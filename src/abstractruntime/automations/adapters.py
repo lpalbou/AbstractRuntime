@@ -73,6 +73,7 @@ def create_automation_node_handler(
             c.prepare_context(turn)
             return StepPlan(node_id=node_id, next_node=routes[""])
         if adapter_id == "automation.dispatch":
+            # None: a run that could not be prepared starts nothing (`record_outcome` fails it).
             return StepPlan(node_id=node_id, effect=c.dispatch(turn), next_node=routes[""])
         if adapter_id == "automation.record_outcome":
             return StepPlan(node_id=node_id, next_node=routes[c.record_outcome(turn)])

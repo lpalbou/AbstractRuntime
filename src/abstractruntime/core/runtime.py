@@ -484,6 +484,22 @@ NODE_TRACE_LEAF_CAP = 4 * 1024
 _DEFAULT_GLOBAL_MEMORY_RUN_ID = "global_memory"
 
 
+# Typed reasons a START_SUBWORKFLOW child could not be STARTED, in the failed outcome's
+# `error_details` as `{START_FAILURE_KEY: <code>, "workflow_id": ...}`: its workflow is not in the
+# registry, the host's policy refuses it (the gateway's catalog guard), its inputs cannot be
+# resolved. With `payload._absorb_failure` the details reach the effect's result beside
+# `absorbed_failure`, so a caller (the automation controller) decides from the code, never from
+# the error text.
+START_FAILURE_KEY = "start_failure"
+START_FAILURE_WORKFLOW_NOT_FOUND = "workflow_not_found"
+START_FAILURE_WORKFLOW_NOT_ALLOWED = "workflow_not_allowed"
+START_FAILURE_INPUTS_UNRESOLVABLE = "inputs_unresolvable"
+
+
+def start_failure_details(code: str, workflow_id: Any) -> Dict[str, Any]:
+    return {START_FAILURE_KEY: str(code), "workflow_id": str(workflow_id or "")}
+
+
 class StaleResumeError(ValueError):
     """A resume refused because its wait is no longer the run's current wait.
 
@@ -3225,14 +3241,16 @@ class Runtime:
                     if absorb and plan.next_node:
                         self._health.increment("absorbed_failures_total")
                         if effect.result_key:
-                            _set_nested(
-                                run.vars,
-                                effect.result_key,
-                                {
-                                    "ok": False,
-                                    "absorbed_failure": str(outcome.error or "unknown error"),
-                                },
-                            )
+                            absorbed: Dict[str, Any] = {
+                                "ok": False,
+                                "absorbed_failure": str(outcome.error or "unknown error"),
+                            }
+                            # The handler's typed fields (`error_details`, e.g. a child that could
+                            # not start: `start_failure`), so a caller decides from them, never
+                            # from the error text.
+                            if isinstance(getattr(outcome, "error_details", None), dict):
+                                absorbed["details"] = copy.deepcopy(outcome.error_details)
+                            _set_nested(run.vars, effect.result_key, absorbed)
                         controlled = _abort_if_externally_controlled()
                         if controlled is not None:
                             return controlled
@@ -4485,7 +4503,7 @@ class Runtime:
         self._health.increment("effect_failures_total")
         self._health.record_error("effect", str(last_error or "unknown error"))
         return EffectOutcome.failed(
-            f"Effect failed after {max_attempts} attempts: {last_error}"
+            f"Effect failed after {max_attempts} attempts: {last_error}", error_details=last_details
         )
 
     @staticmethod
@@ -5173,7 +5191,11 @@ class Runtime:
                 return EffectOutcome.completed(
                     _tool_result(success=False, output=None, error=f"Workflow '{workflow_id}' not found in registry")
                 )
-            return EffectOutcome.failed(f"Workflow '{workflow_id}' not found in registry")
+            return EffectOutcome.failed(
+                f"Workflow '{workflow_id}' not found in registry",
+                retryable=False,  # deterministic: the same lookup fails the same way
+                error_details=start_failure_details(START_FAILURE_WORKFLOW_NOT_FOUND, workflow_id),
+            )
 
         sub_vars_raw = effect.payload.get("vars")
         sub_vars: Dict[str, Any] = dict(sub_vars_raw) if isinstance(sub_vars_raw, dict) else {}
@@ -5195,7 +5217,9 @@ class Runtime:
                 msg = f"start_subworkflow could not resolve vars {sorted(k for k in resolve_keys if isinstance(k, str))}: {exc}"
                 if wrap_as_tool_result:
                     return EffectOutcome.completed(_tool_result(success=False, output=None, error=msg))
-                return EffectOutcome.failed(msg)
+                return EffectOutcome.failed(
+                    msg, retryable=False, error_details=start_failure_details(START_FAILURE_INPUTS_UNRESOLVABLE, workflow_id)
+                )
 
         # Inherit workspace policy into child runs by default.
         #

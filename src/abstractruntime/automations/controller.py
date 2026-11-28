@@ -31,6 +31,12 @@ from typing import Any, Dict, Optional, Sequence
 
 from ..core.models import Effect, EffectType, RunState, RunStatus
 from ..core.run_origin import ORIGIN_KEY, origin_for
+from ..core.runtime import (
+    START_FAILURE_INPUTS_UNRESOLVABLE,
+    START_FAILURE_KEY,
+    START_FAILURE_WORKFLOW_NOT_ALLOWED,
+    START_FAILURE_WORKFLOW_NOT_FOUND,
+)
 from ..triggers.cloudevents import ensure_cloudevent_attributes, to_cloudevent
 from ..triggers.manual import manual_event_id
 from ..triggers.protocol import format_timestamp, parse_timestamp
@@ -828,7 +834,7 @@ def admit(turn: Turn) -> str:
             return "rearm"
         if pending.get("phase") == "backoff" and not _due(turn.now, pending.get("retry_at")):
             return "rearm"
-        return "dispatch"
+        return "dispatch"  # a pending `prepare_error` is completed by `record_outcome` (dispatch skips it)
 
     binding = definition["trigger"]
     index = int(state.get("next_index") or 1)
@@ -869,7 +875,20 @@ def admit(turn: Turn) -> str:
         coalesced = admission.get("coalesced")
         first_run_id = occurrence_run_id(turn.automation_id, revision=revision, index=index)
 
-    prepared = build_prepared(turn, index=index, envelope=envelope, first_run_id=first_run_id, inputs=inputs)
+    prepare_error: Optional[Dict[str, Any]] = None
+    try:
+        prepared = build_prepared(turn, index=index, envelope=envelope, first_run_id=first_run_id, inputs=inputs)
+    except Exception as exc:  # noqa: BLE001 - any failure to prepare THIS run fails this run (R1)
+        # The host's input resolver, a missing artifact store, an unreadable growing history...:
+        # the run is admitted (its tick is consumed, so the next scheduled time tries again) and
+        # completed failed by `record_outcome`; nothing of it is dispatched.
+        prepared = {
+            "workflow_id": definition["target"]["workflow_id"],
+            "session_id": first_run_id,
+            "workspace_root": definition["workspace_root"],
+            "input_data": {},
+        }
+        prepare_error = {"error": PREPARE_FAILED_REASON, "error_detail": f"{type(exc).__name__}: {exc}"}
     new_pending = {
         "run_id": first_run_id,
         "index": index,
@@ -883,6 +902,7 @@ def admit(turn: Turn) -> str:
         "retry": copy.deepcopy(definition["policy"]["retry"]),
         "session_kind": occurrence_session_kind(definition, turn.automation_id),
         "stop_requested": False,
+        **({PREPARE_ERROR_KEY: prepare_error} if prepare_error else {}),
     }
     if coalesced:
         append_observation(
@@ -925,7 +945,33 @@ def prepare_context(turn: Turn) -> None:
     pending = turn.state.get("pending_occurrence")
     if pending is None:
         raise ControllerSeamError("prepare_context reached without a pending occurrence")
-    resolve_strict(pending["prepared"], artifact_store=turn.artifact_store)
+    if pending.get(PREPARE_ERROR_KEY):
+        return
+    try:
+        resolve_strict(pending["prepared"], artifact_store=turn.artifact_store)
+    except Exception as exc:  # noqa: BLE001 - its frozen inputs are unreadable: THIS run fails (R1)
+        _fail_preparation(turn, pending, INPUTS_UNREADABLE_REASON, exc, node_id="prepare_context")
+
+
+PREPARE_ERROR_KEY = "prepare_error"  # `pending_occurrence[...]`: `{error, error_detail}` of a run that could not be prepared
+PREPARE_FAILED_REASON = "This run could not be prepared."
+INPUTS_UNREADABLE_REASON = "This run's inputs could not be read."
+DISPATCH_FAILED_REASON = "This run could not be started."
+CHILD_MISSING_REASON = "This run was started, but its record cannot be found."
+CHILD_ID_MISMATCH_REASON = "This run was started under another id."
+
+
+def _fail_preparation(turn: Turn, pending: Dict[str, Any], reason: str, exc: BaseException, *, node_id: str) -> None:
+    """Record (one decision, replay-safe) that THIS run cannot be prepared: `record_outcome`
+    completes it failed; `dispatch` starts nothing for it."""
+    turn.decide(
+        "automation.prepare_failed",
+        int(pending["index"]),
+        fields={"run_id": pending["run_id"], "index": int(pending["index"]), "error": reason,
+                "error_detail": f"{type(exc).__name__}: {exc}"},
+        state={"pending_occurrence": {**pending, PREPARE_ERROR_KEY: {"error": reason, "error_detail": f"{type(exc).__name__}: {exc}"}}},
+        node_id=node_id,
+    )
 
 
 # --- dispatch --------------------------------------------------------------------------------
@@ -956,13 +1002,16 @@ def _occurrence_vars(pending: Dict[str, Any], prepared: Dict[str, Any], *, autom
     return child_vars
 
 
-def dispatch(turn: Turn) -> Effect:
-    """Record the dispatch of the current attempt and start (or re-attach to) its child."""
+def dispatch(turn: Turn) -> Optional[Effect]:
+    """Record the dispatch of the current attempt and start (or re-attach to) its child; None (no
+    effect) for a run that could not be prepared (`record_outcome` completes it failed)."""
     turn.reconcile()
     state = turn.state
     pending = state.get("pending_occurrence")
     if pending is None:
         raise ControllerSeamError("dispatch reached without a pending occurrence")
+    if pending.get(PREPARE_ERROR_KEY):
+        return None
     if pending["phase"] != "dispatched":
         child_id = occurrence_run_id(
             turn.automation_id,
@@ -985,7 +1034,11 @@ def dispatch(turn: Turn) -> Effect:
     # Keys the occurrence run resolves itself stay refs here: the dispatch effect (ledger, node
     # traces) never carries inbound email content.
     visible = {**raw, "input_data": {k: v for k, v in raw_input.items() if k not in held_keys}}
-    prepared = resolve_strict(visible, artifact_store=turn.artifact_store)
+    try:
+        prepared = resolve_strict(visible, artifact_store=turn.artifact_store)
+    except Exception as exc:  # noqa: BLE001 - its frozen inputs are unreadable: THIS run fails (R1)
+        _fail_preparation(turn, pending, INPUTS_UNREADABLE_REASON, exc, node_id="dispatch")
+        return None
     child_vars = _occurrence_vars(pending, prepared, automation_id=turn.automation_id)
     for key in held_keys:
         child_vars[key] = copy.deepcopy(raw_input[key])
@@ -996,6 +1049,10 @@ def dispatch(turn: Turn) -> Effect:
         "run_id": pending["run_id"],
         "async": True,
         "wait": True,
+        # The runtime's one failure absorption: a failed dispatch lands in DISPATCH_RESULT_KEY
+        # (`absorbed_failure` + its typed `details`) and the controller goes on to
+        # `record_outcome`, which fails THIS occurrence when the child could not start.
+        "_absorb_failure": True,
     }
     if held_keys:
         payload["resolve_vars"] = sorted(held_keys)
@@ -1005,8 +1062,13 @@ def dispatch(turn: Turn) -> Effect:
 # --- record_outcome ------------------------------------------------------------------------------
 
 
-def complete_occurrence(turn: Turn, *, status: str, outcome: Optional[Dict[str, Any]], node_id: str) -> Dict[str, Any]:
-    """The single `automation.completed` decision (and attention allocation) of an occurrence."""
+def complete_occurrence(turn: Turn, *, status: str, outcome: Optional[Dict[str, Any]], node_id: str,
+                        quiet: bool = False, extra_state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """The single `automation.completed` decision (and attention allocation) of an occurrence.
+
+    A failed one records its reason as `error`. `quiet`: no attention item (nobody is notified
+    or mailed), for an occurrence closed long after the fact (`commands._revive`). `extra_state`:
+    more state set by the same decision (a pause with its cause)."""
     definition, state = turn.definition, turn.state
     pending = state["pending_occurrence"]
     attention = None
@@ -1028,7 +1090,7 @@ def complete_occurrence(turn: Turn, *, status: str, outcome: Optional[Dict[str, 
         if notify is not None:
             seq += 1
             attention = {"kind": "notify", "seq": seq, **notify}
-    elif status == "failed":
+    elif status == "failed" and not quiet:
         seq += 1
         body = str((outcome or {}).get("error") or "The occurrence failed.")  # whole (root ADR 0054)
         attention = {"kind": "failure", "seq": seq, "title": f"{definition['title']} failed", "body": body}
@@ -1057,12 +1119,37 @@ def complete_occurrence(turn: Turn, *, status: str, outcome: Optional[Dict[str, 
             "finished_at": turn.now,
             "notify": notify,
             "attention": attention,
+            **({"error": str((outcome or {}).get("error") or "The occurrence failed.")} if status == "failed" else {}),
+            # The raw technical text behind a plain `error`, when the caller has one.
+            **({"error_detail": str(outcome["error_detail"])} if status == "failed" and (outcome or {}).get("error_detail") else {}),
+            # A run that never started (no run exists for it: its run routes answer 404).
+            **({"not_started": True} if (outcome or {}).get("not_started") else {}),
         },
         # A one-shot automation (a wake, backlog 1045) ends after its occurrence, whatever its source.
         state={"pending_occurrence": None, "last_outcome": last_outcome, "attention_seq": seq,
-               **({"exhausted": True} if definition.get("one_shot") else {})},
+               **({"exhausted": True} if definition.get("one_shot") else {}), **(extra_state or {})},
         node_id=node_id,
     )
+
+
+def workflow_not_installed_reason(workflow_id: Any) -> str:
+    return (
+        f"This run could not start: its workflow ({workflow_id}) is no longer installed. "
+        "Edit the automation to choose a workflow that is installed."
+    )
+
+
+def start_failure_reason(details: Dict[str, Any], *, message: str) -> str:
+    """The failed attempt's reason, decided by the typed `details.start_failure` (never the text)."""
+    code = details.get(START_FAILURE_KEY)
+    workflow_id = details.get("workflow_id") or "?"
+    if code == START_FAILURE_WORKFLOW_NOT_FOUND:
+        return workflow_not_installed_reason(workflow_id)
+    if code == START_FAILURE_WORKFLOW_NOT_ALLOWED:
+        return "This run could not start: its workflow is not allowed any more. Edit the automation to choose another workflow."
+    if code == START_FAILURE_INPUTS_UNRESOLVABLE:
+        return INPUTS_UNREADABLE_REASON
+    return DISPATCH_FAILED_REASON
 
 
 def record_outcome(turn: Turn) -> str:
@@ -1074,24 +1161,52 @@ def record_outcome(turn: Turn) -> str:
     turn.reconcile()
     state = turn.state
     pending = state.get("pending_occurrence")
+    if isinstance(pending, dict) and pending.get(PREPARE_ERROR_KEY):
+        # Could not be prepared (`admit`, `prepare_context`, `dispatch`): THIS run fails, no retry
+        # (the same inputs would fail the same way); the automation goes on (R1).
+        complete_occurrence(turn, status="failed", outcome={"success": False, **pending[PREPARE_ERROR_KEY]}, node_id="record_outcome")
+        return "next"
     if pending is None or pending.get("phase") != "dispatched":
         return "next"  # already recorded (a replayed step)
     delivered = turn.run.vars.get("_temp", {}).get("automation_dispatch") if isinstance(turn.run.vars.get("_temp"), dict) else None
+    absorbed = delivered.get("absorbed_failure") if isinstance(delivered, dict) else None
+    details = delivered.get("details") if isinstance(delivered, dict) and isinstance(delivered.get("details"), dict) else {}
     if isinstance(delivered, dict) and delivered.get("sub_run_id") not in (None, pending["run_id"]):
-        raise ControllerSeamError(
+        # The runtime started the child under another id: THIS run fails (its retry setting applies).
+        outcome: Dict[str, Any] = {"success": False, "error": CHILD_ID_MISMATCH_REASON, "error_detail": (
             f"START_SUBWORKFLOW started {delivered.get('sub_run_id')} instead of the deterministic "
-            f"occurrence id {pending['run_id']}: this runtime ignores START_SUBWORKFLOW.payload.run_id"
-        )
-    child = turn.run_store.load(pending["run_id"])
-    if child is None:
-        raise ControllerSeamError(f"occurrence run {pending['run_id']} does not exist after dispatch")
-    if child.status not in TERMINAL:
-        return "dispatch"
-    outcome = normalize_occurrence_output(child, artifact_store=turn.artifact_store)
-    if outcome["success"]:
-        complete_occurrence(turn, status="completed", outcome=outcome, node_id="record_outcome")
+            f"occurrence id {pending['run_id']}: this runtime ignores START_SUBWORKFLOW.payload.run_id")}
+        cancelled = bool(pending.get("stop_requested"))
+    elif absorbed is not None and details.get(START_FAILURE_KEY):
+        # Its workflow is not installed / not allowed, or its inputs could not be resolved: the run
+        # fails once, no retry inside it (the same frozen target would fail the same way), with its
+        # attention item. No pause: the automation stays active and the next scheduled time tries
+        # again (R1: only a person deactivates an automation).
+        # The plain sentence for the person; the raw text (the host's message) aside.
+        outcome = {"success": False, "error": start_failure_reason(details, message=str(absorbed)), "error_detail": str(absorbed)}
+        status = "cancelled" if pending.get("stop_requested") else "failed"
+        complete_occurrence(turn, status=status, outcome=outcome, node_id="record_outcome")
         return "next"
-    if child.status == RunStatus.CANCELLED or pending.get("stop_requested"):
+    elif absorbed is not None:
+        # The dispatch failed for another reason (a store, the registry, the host): THIS run fails
+        # (its retry setting applies); the automation goes on.
+        outcome = {"success": False, "error": DISPATCH_FAILED_REASON, "error_detail": str(absorbed)}
+        cancelled = bool(pending.get("stop_requested"))
+    else:
+        child = turn.run_store.load(pending["run_id"])
+        if child is None:
+            outcome = {"success": False, "error": CHILD_MISSING_REASON,
+                       "error_detail": f"occurrence run {pending['run_id']} does not exist after dispatch"}
+            cancelled = bool(pending.get("stop_requested"))
+        else:
+            if child.status not in TERMINAL:
+                return "dispatch"
+            outcome = normalize_occurrence_output(child, artifact_store=turn.artifact_store)
+            if outcome["success"]:
+                complete_occurrence(turn, status="completed", outcome=outcome, node_id="record_outcome")
+                return "next"
+            cancelled = child.status == RunStatus.CANCELLED or bool(pending.get("stop_requested"))
+    if cancelled:
         complete_occurrence(turn, status="cancelled", outcome=outcome, node_id="record_outcome")
         return "next"
     retry = pending.get("retry") or {"max_attempts": 1}
@@ -1109,6 +1224,7 @@ def record_outcome(turn: Turn) -> str:
                 "index": int(pending["index"]),
                 "attempt": attempt,
                 "error": outcome.get("error"),
+                **({"error_detail": outcome["error_detail"]} if outcome.get("error_detail") else {}),
                 "retry_at": retry_at,
             },
             state={"pending_occurrence": {**pending, "attempt": attempt + 1, "phase": "backoff", "retry_at": retry_at}},

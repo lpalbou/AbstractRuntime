@@ -16,6 +16,9 @@ import pytest
 from automation_harness import Clock, at, children, create, drive, make_runtime, make_stores
 from abstractruntime.automations.ledger import automation_records
 
+# The remote CI runs `-m basic` (and a focused list): this file belongs to it.
+pytestmark = pytest.mark.basic
+
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
@@ -67,17 +70,20 @@ def test_the_resolver_runs_at_each_admission_and_its_answer_reaches_the_occurren
     assert frozen == [["/data/pictures"], ["/data/pictures", "/data/downloads"]]
 
 
-def test_a_resolver_that_does_not_answer_a_dict_fails_the_admission_loudly(env):
-    from abstractruntime.automations.controller import ControllerSeamError
+def test_a_resolver_that_does_not_answer_a_dict_fails_that_run(env):
+    from abstractruntime.automations.ledger import automation_records
+    from abstractruntime.core.models import RunStatus
 
     runtime, clock = env
     runtime.set_occurrence_input_resolver(lambda definition, input_data: None)
     aid = create(runtime, clock)
-    with pytest.raises(ControllerSeamError, match="occurrence input resolver returned NoneType"):
-        drive(runtime, aid)
-        at(runtime, clock, aid, "2026-01-01T00:00:30+00:00")
-    # Never a child started on stale inputs.
+    state = drive(runtime, aid)
+    # Never a child started on stale inputs; that run fails and the automation goes on (2026-11-28).
     assert not children(runtime, aid)
+    [done] = [r["payload"] for r in automation_records(runtime.ledger_store, aid, "automation.completed")]
+    assert (done["status"], done["error"]) == ("failed", "This run could not be prepared.")
+    assert "occurrence input resolver returned NoneType" in done["error_detail"]
+    assert state.status == RunStatus.WAITING and state.waiting.until is not None
 
 
 def test_the_setter_refuses_a_non_callable():

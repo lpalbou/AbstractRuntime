@@ -16,6 +16,9 @@ from abstractruntime.automations import list_occurrences, occurrence_run_id
 from abstractruntime.automations.ledger import automation_records
 from abstractruntime.core.models import RunStatus, WaitReason
 
+# The remote CI runs `-m basic` (and a focused list): this file belongs to it.
+pytestmark = pytest.mark.basic
+
 STORES = ["json", "sqlite"]
 DECISIONS = ["automation:admitted:", "automation:dispatched:", "automation:retry_scheduled:", "automation:completed:"]
 
@@ -195,11 +198,11 @@ def test_a_dispatch_that_recomputes_a_field_is_an_identity_conflict(tmp_path, mo
         return out
 
     monkeypatch.setattr(controller_mod, "_occurrence_vars", recomputing)
-    conflict = None
-    try:
-        state = drive(runtime, aid)
-        conflict = state.error if state.status == RunStatus.FAILED else None
-    except Exception as exc:  # the conflict may surface as a raised error
-        conflict = f"{type(exc).__name__}: {exc}"
-    assert conflict is not None and "already exists with a different" in conflict, conflict
-    assert len(children(runtime, aid)) == 1
+    state = drive(runtime, aid)
+    # The conflict fails THAT attempt (2026-11-28 ruling: a failure never ends an automation); the
+    # controller lives on and the attempt's raw error is kept as `error_detail`.
+    from abstractruntime.automations.ledger import automation_records
+
+    assert state.status != RunStatus.FAILED
+    [retry] = [r["payload"] for r in automation_records(runtime.ledger_store, aid, "automation.retry_scheduled")][:1]
+    assert retry["error"] == "This run could not be started." and "already exists with a different" in retry["error_detail"]

@@ -233,6 +233,11 @@ def test_real_abstractvision_plugin_resident_load_is_the_pipeline_generation_use
         def unload(self):
             self.unloaded = True
 
+        def has_loaded_model(self):
+            # The backend contract since AbstractVision 0.3.38: False before a load and after
+            # `unload`; the plugin reads it to say what is loaded.
+            return self.preloads > 0 and not self.unloaded
+
         def get_capabilities(self):
             return None
 

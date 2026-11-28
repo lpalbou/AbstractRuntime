@@ -225,6 +225,18 @@ _OCCURRENCE_RECORDS = (
 )
 
 
+# The records that commit a definition (each carries the whole `definition` of its revision).
+_DEFINITION_RECORDS = ("automation.created", "automation.revised")
+
+
+def occurrence_task(definition: Mapping[str, Any]) -> str:
+    """The task a run of `definition` carries, as the person wrote it: the target's `prompt`
+    input, before the controller frames it (`controller._render_prompt` puts the trigger line
+    above it); "" when the target takes no prompt (an event-only run)."""
+    prompt = ((definition.get("target") or {}).get("input_data") or {}).get("prompt")
+    return prompt if isinstance(prompt, str) else ""
+
+
 def _fold_occurrence_record(rows: Dict[int, Dict[str, Any]], rec: Mapping[str, Any]) -> None:
     """Apply one occurrence ledger record (append order) to `{index: row}`. The admitted
     record's prompt stays RAW here (`_prompt`): `_finish_occurrence_row` resolves it, only for
@@ -247,11 +259,15 @@ def _fold_occurrence_record(rows: Dict[int, Dict[str, Any]], rec: Mapping[str, A
             "finished_at": None,
             "notify": None,
             "attention": None,
+            "error": None,
+            "error_detail": None,
+            "_last_at": p.get("at"),
         }
         return
     row = rows.get(index)
     if row is None:
         return
+    row["_last_at"] = p.get("at") or row.get("_last_at")
     if rec["name"] == "automation.dispatched":
         row.update(run_id=p["run_id"], attempts=int(p["attempt"]), status="running")
         if p["run_id"] not in row["run_ids"]:
@@ -265,13 +281,32 @@ def _fold_occurrence_record(rows: Dict[int, Dict[str, Any]], rec: Mapping[str, A
             finished_at=p.get("finished_at"),
             notify=p.get("notify"),
             attention=p.get("attention"),
+            error=p.get("error"),
+            error_detail=p.get("error_detail"),
         )
+        if p.get("not_started"):
+            row["not_started"] = True
 
 
-def _finish_occurrence_row(runtime: Any, row: Dict[str, Any]) -> Dict[str, Any]:
+def _finish_occurrence_row(runtime: Any, row: Dict[str, Any], controller: Optional[RunState] = None) -> Dict[str, Any]:
     """The public row: `user_turn` from the admitted prompt (an email occurrence's framed prompt
-    is an artifact, bodies stay out of the ledger: resolved here, one row at a time)."""
-    out = {k: v for k, v in row.items() if k != "_prompt"}
+    is an artifact, bodies stay out of the ledger: resolved here, one row at a time).
+
+    A STRANDED occurrence (`stranded_occurrence_index`: the one a stopped controller died on,
+    whose run was never created) is served as what it is, derived at read time, nothing
+    written: `status: failed`, `not_started: true` (no run exists: its run routes answer 404),
+    `error` = a plain sentence (`commands.stranded_run_error`), `error_detail` = the controller's
+    own error verbatim, `finished_at` = when its last record was decided (the dispatch the
+    controller died on)."""
+    out = {k: v for k, v in row.items() if k not in ("_prompt", "_last_at")}
+    if controller is not None and stranded_occurrence_index(controller, runtime.run_store) == row["index"] \
+            and row.get("status") in ("admitted", "running"):
+        from .commands import stopped_facts, stranded_run_error
+
+        facts = stopped_facts(controller, workflow_registry=getattr(runtime, "workflow_registry", None),
+                              run_store=runtime.run_store)
+        out.update(status="failed", not_started=True, finished_at=row.get("_last_at"),
+                   error=stranded_run_error(facts), error_detail=(facts or {}).get("detail"))
     prompt = row.get("_prompt")
     if is_artifact_ref(prompt):
         try:
@@ -282,25 +317,51 @@ def _finish_occurrence_row(runtime: Any, row: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def stranded_occurrence_index(controller: RunState, run_store: Any) -> Optional[int]:
+    """The index of the occurrence a STOPPED controller (status failed/cancelled) died on when
+    that occurrence's run does not exist (admitted, or dispatched but never started); None
+    otherwise. A read: nothing is written."""
+    if controller.status not in (RunStatus.FAILED, RunStatus.CANCELLED):
+        return None
+    pending = state_of(controller).get("pending_occurrence")
+    if not isinstance(pending, dict) or pending.get("phase") not in ("admitted", "dispatched"):
+        return None
+    if pending.get("phase") == "dispatched" and run_store.load(str(pending.get("run_id"))) is not None:
+        return None
+    return int(pending["index"])
+
+
 def list_occurrences(
     runtime: Any, automation_id: str, *, cursor: Optional[str] = None, limit: int = 50
 ) -> Dict[str, Any]:
     """Occurrences, newest first, from the automation's ledger: `Page{items, next_cursor}`.
 
     Item: `{index, run_id, run_ids, attempts, revision, event_id, fired_at,
-    trigger: {source_id, source_version}, user_turn, status, finished_at,
-    notify, attention}`; `status` is `admitted | running | backoff | completed
-    | failed | cancelled`. Prompt artifacts are resolved for the returned page only.
+    trigger: {source_id, source_version}, user_turn, task, status, finished_at,
+    notify, attention, error, error_detail, not_started?}` (`error`: a failed occurrence's reason, None
+    otherwise; `error_detail`: the technical text behind it, when one was recorded); `status` is `admitted | running | backoff | completed
+    | failed | cancelled`; `not_started: true` marks the stranded run of a stopped automation
+    (no run exists: see `_finish_occurrence_row`). `user_turn` is the run's framed input (the trigger line, then the
+    task); `task` is the task as the person wrote it for THAT run (`occurrence_task`: the
+    definition's prompt at the revision the run was admitted under; "" when the run has none).
+    Prompt artifacts are resolved for the returned page only.
     For the newest occurrence alone, `latest_occurrence` reads only the ledger's tail.
     """
-    _load_automation(runtime.run_store, automation_id)
+    controller = _load_automation(runtime.run_store, automation_id)
     before = _cursor_index(cursor)
     limit = max(1, min(int(limit), 500))
     rows: Dict[int, Dict[str, Any]] = {}
-    for rec in automation_records(runtime.ledger_store, automation_id, *_OCCURRENCE_RECORDS):
+    tasks: Dict[int, str] = {}
+    for rec in automation_records(runtime.ledger_store, automation_id, *_OCCURRENCE_RECORDS, *_DEFINITION_RECORDS):
+        if rec["name"] in _DEFINITION_RECORDS:
+            definition = rec["payload"].get("definition") or {}
+            tasks[int(definition.get("revision") or 0)] = occurrence_task(definition)
+            continue
         _fold_occurrence_record(rows, rec)
+    for row in rows.values():
+        row["task"] = tasks.get(int(row.get("revision") or 0), "")
     ordered = sorted((r for i, r in rows.items() if before is None or i < before), key=lambda r: -r["index"])
-    page = [_finish_occurrence_row(runtime, r) for r in ordered[:limit]]
+    page = [_finish_occurrence_row(runtime, r, controller) for r in ordered[:limit]]
     next_cursor = f"{OCCURRENCE_CURSOR_PREFIX}{page[-1]['index']}" if len(ordered) > limit else None
     return {"items": page, "next_cursor": next_cursor}
 
@@ -315,7 +376,7 @@ def latest_occurrence(runtime: Any, automation_id: str, *, user_turn: bool = Tru
     the ledger and resolved every past prompt artifact per summary row). `user_turn=False`
     skips resolving the prompt (a summary does not show it; the row's `user_turn` is None).
     """
-    _load_automation(runtime.run_store, automation_id)
+    controller = _load_automation(runtime.run_store, automation_id)
     tail: List[Dict[str, Any]] = []
     for rec in automation_records_newest_first(runtime.ledger_store, automation_id, *_OCCURRENCE_RECORDS):
         tail.append(rec)
@@ -327,9 +388,16 @@ def latest_occurrence(runtime: Any, automation_id: str, *, user_turn: bool = Tru
     for rec in reversed(tail):
         _fold_occurrence_record(rows, rec)
     row = rows[max(rows)]
+    definition = definition_of(controller)
+    if int(row.get("revision") or 0) == int(definition["revision"]):
+        row["task"] = occurrence_task(definition)
+    else:  # the newest run predates an edit: the definition it ran under (a full read, rare)
+        row["task"] = next((occurrence_task(r["payload"].get("definition") or {})
+                            for r in automation_records(runtime.ledger_store, automation_id, *_DEFINITION_RECORDS)
+                            if int((r["payload"].get("definition") or {}).get("revision") or 0) == int(row.get("revision") or 0)), "")
     if not user_turn:
         row = {**row, "_prompt": None}
-    return _finish_occurrence_row(runtime, row)
+    return _finish_occurrence_row(runtime, row, controller)
 
 
 # --- discussion --------------------------------------------------------------------------
@@ -380,7 +448,7 @@ def automation_timeline_messages(
             answer = normalize_occurrence_output(child, artifact_store=runtime.artifact_store)["answer"]
             answer = answer if answer.strip() else "(The occurrence completed without a text answer.)"
         elif done["status"] == "failed":
-            body = (done.get("attention") or {}).get("body") or "no error recorded"
+            body = done.get("error") or (done.get("attention") or {}).get("body") or "no error recorded"
             answer = f"(This occurrence failed after {done['attempts']} attempt(s): {body})"
         else:
             answer = "(This occurrence was stopped before it finished.)"

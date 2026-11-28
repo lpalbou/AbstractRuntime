@@ -700,3 +700,129 @@ def test_adapter_never_admits_at_or_before_its_cursor():
     assert admission["state"]["source_state"]["cursor_seq"] == 3
     assert admission["state"]["source_state"]["mail_cursor"] == {"uidvalidity": 9, "last_uid": 2, "folder": "INBOX"}
     assert adapter.prepare(binding, state=state, now=T0) == {"kind": "idle"}  # no events at hand: nothing pending
+
+
+def test_mail_that_arrived_while_the_automation_was_dead_is_admitted_when_it_comes_back(tmp_path, ca, monkeypatch):
+    """An automation whose controller died is re-armed from its death (2026-11-28 ruling, R3):
+    mail that arrived while it was dead is admitted when it comes back, like after a downtime."""
+    from automation_harness import wake
+    from abstractruntime.automations.commands import recover_stopped_automations
+    from abstractruntime.core.models import RunStatus
+
+    rt, feeder, ctx = _plane(tmp_path, ca)
+    clock = Clock(monkeypatch)
+    aid = _email_automation(rt, clock, config={"uses_model": False})
+    drive(rt, aid)
+    run = rt.run_store.load(aid)
+    run.status, run.error, run.updated_at, run.waiting = RunStatus.FAILED, "RuntimeError: crash", "2026-01-01T00:00:01+00:00", None
+    rt.run_store.save(run)
+    payload = {"kind": "email", "account_ref": REF, "folder": "INBOX", "uidvalidity": 7, "uid": 1,
+               "from_address": "a@example.test", "subject": "while dead", "body_text": "x", "attachments": []}
+    rt.event_inbox.append(stream=f"email:{REF}:INBOX", event_id=email_event_id(REF, "INBOX", 7, 1), payload=payload,
+                          appended_at="2026-01-01T00:10:00+00:00")
+    clock.set("2026-01-01T01:00:00+00:00")
+    assert recover_stopped_automations(rt, now=clock.now) == [aid]
+    wake(rt, aid)
+    drive(rt, aid)
+    assert len(children(rt, aid)) == 1
+    assert [[e["subject"] for e in x["trigger"]["emails"]] for x in SEEN_INPUTS] == [["while dead"]]
+
+
+def test_an_email_automation_that_dies_reading_its_events_never_loops(tmp_path, ca, monkeypatch):
+    """A controller that dies while reading its events (here: its runtime lost the event inbox, a
+    kept raise) waits for its next event: with the runner polling at a frozen clock it dies once per
+    wake, never at every poll."""
+    from automation_harness import wake
+    from abstractruntime.automations.commands import revive_dead_controller
+    from abstractruntime.automations.controller import ControllerSeamError
+    from abstractruntime.core.models import RunStatus
+
+    rt, feeder, ctx = _plane(tmp_path, ca)
+    clock = Clock(monkeypatch)
+    aid = _email_automation(rt, clock, config={"uses_model": False})
+    drive(rt, aid)
+    inbox = rt.event_inbox
+    rt.set_event_inbox(None)
+    deaths = 0
+
+    def runner_pass():
+        nonlocal deaths
+        st = rt.run_store.load(aid)
+        if st.status == RunStatus.WAITING and st.waiting and st.waiting.until and st.waiting.until <= clock.now:
+            wake(rt, aid)  # the runner resumes a due wake
+        try:
+            st = drive(rt, aid)
+        except ControllerSeamError:
+            st = rt.run_store.load(aid)
+            st.status, st.error, st.updated_at = RunStatus.FAILED, "ControllerSeamError: no event inbox", clock.now
+            rt.run_store.save(st)
+        if st.status == RunStatus.FAILED:
+            deaths += 1
+            revive_dead_controller(rt, aid, now=clock.now)
+
+    wake(rt, aid)  # a new event wakes it: it dies reading its events
+    for _ in range(30):
+        runner_pass()
+    assert deaths == 1
+    st = rt.run_store.load(aid)
+    assert st.status == RunStatus.WAITING and st.waiting.until is None  # waits for its next event
+    wake(rt, aid)  # the next event: one more attempt, one more death
+    for _ in range(30):
+        runner_pass()
+    assert deaths == 2
+    rt.set_event_inbox(inbox)  # the host is fixed: the next event is handled
+    payload = {"kind": "email", "account_ref": REF, "folder": "INBOX", "uidvalidity": 7, "uid": 1,
+               "from_address": "a@example.test", "subject": "after", "body_text": "x", "attachments": []}
+    rt.event_inbox.append(stream=f"email:{REF}:INBOX", event_id=email_event_id(REF, "INBOX", 7, 1), payload=payload,
+                          appended_at="2026-01-01T00:00:05+00:00")
+    wake(rt, aid)
+    drive(rt, aid)
+    assert len(children(rt, aid)) == 1 and deaths == 2
+
+
+def test_the_mail_a_dying_attempt_was_reading_is_admitted_at_the_next_wake(tmp_path, ca, monkeypatch):
+    """A mail appended at 00:59, the controller dies reading it at 01:00 and comes back; a second
+    mail at 01:30: at the next wake BOTH are admitted, in order, none twice (its cursor is kept,
+    never re-armed past what it was reading)."""
+    from automation_harness import wake
+    from abstractruntime.automations import controller as controller_mod
+    from abstractruntime.automations.commands import revive_dead_controller
+    from abstractruntime.core.models import RunStatus
+
+    rt, feeder, ctx = _plane(tmp_path, ca)
+    clock = Clock(monkeypatch)
+    aid = _email_automation(rt, clock, config={"uses_model": False})
+    drive(rt, aid)
+
+    def mail(uid, subject, at):
+        payload = {"kind": "email", "account_ref": REF, "folder": "INBOX", "uidvalidity": 7, "uid": uid,
+                   "from_address": "a@example.test", "subject": subject, "body_text": "x", "attachments": []}
+        rt.event_inbox.append(stream=f"email:{REF}:INBOX", event_id=email_event_id(REF, "INBOX", 7, uid), payload=payload,
+                              appended_at=at)
+
+    mail(1, "at 00:59", "2026-01-01T00:59:00+00:00")
+    clock.set("2026-01-01T01:00:00+00:00")
+    real_admit = controller_mod.admit
+
+    def dying_admit(turn):
+        raise controller_mod.ControllerSeamError("trigger wait kind 'weird' is not supported by the v1 controller")
+
+    monkeypatch.setattr(controller_mod, "admit", dying_admit)
+    wake(rt, aid)
+    with pytest.raises(controller_mod.ControllerSeamError):
+        drive(rt, aid)
+    run = rt.run_store.load(aid)
+    run.status, run.error, run.updated_at = RunStatus.FAILED, "ControllerSeamError: weird", clock.now
+    rt.run_store.save(run)
+    assert revive_dead_controller(rt, aid, now=clock.now) is True
+    assert rt.run_store.load(aid).waiting.until is None  # waits for its next mail: no loop
+    monkeypatch.setattr(controller_mod, "admit", real_admit)  # healed
+    clock.set("2026-01-01T01:30:00+00:00")
+    mail(2, "at 01:30", "2026-01-01T01:30:00+00:00")
+    wake(rt, aid)
+    drive(rt, aid)
+    clock.set("2026-01-01T02:00:00+00:00")
+    wake(rt, aid)
+    drive(rt, aid)
+    subjects = [e["subject"] for x in SEEN_INPUTS for e in x["trigger"]["emails"]]
+    assert subjects == ["at 00:59", "at 01:30"]

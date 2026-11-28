@@ -83,18 +83,17 @@ def test_workflow_bundle_registry_install_bytes(tmp_path) -> None:
 
 
 @pytest.mark.basic
-def test_default_workflow_bundles_dir_ignores_gateway_env(tmp_path, monkeypatch) -> None:
-    from abstractruntime.workflow_bundle.registry import default_workflow_bundles_dir
+def test_default_workflow_bundles_dir_reads_no_environment_variable(tmp_path, monkeypatch) -> None:
+    """The folder is the caller's `bundles_dir=` parameter: the retired flows-dir variables are ignored."""
+    from abstractruntime.workflow_bundle.registry import WorkflowBundleRegistry, default_workflow_bundles_dir
 
-    gateway_dir = tmp_path / "gateway-flows"
-    framework_dir = tmp_path / "framework-workflows"
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("ABSTRACTGATEWAY_FLOWS_DIR", str(gateway_dir))
-    monkeypatch.delenv("ABSTRACTFRAMEWORK_WORKFLOWS_DIR", raising=False)
-    monkeypatch.delenv("ABSTRACTFLOW_PUBLISH_DIR", raising=False)
-    monkeypatch.delenv("ABSTRACTFLOW_FLOWS_DIR", raising=False)
-
-    assert default_workflow_bundles_dir() != gateway_dir.resolve()
-
-    monkeypatch.setenv("ABSTRACTFRAMEWORK_WORKFLOWS_DIR", str(framework_dir))
-    assert default_workflow_bundles_dir() == framework_dir.resolve()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for name in ("ABSTRACTFRAMEWORK_WORKFLOWS_DIR", "ABSTRACTFLOW_FLOWS_DIR", "ABSTRACTFLOW_PUBLISH_DIR", "ABSTRACTGATEWAY_FLOWS_DIR"):
+        monkeypatch.setenv(name, str(tmp_path / name))
+    expected = (tmp_path / "home" / ".abstractframework" / "workflows").resolve()
+    assert default_workflow_bundles_dir() == expected
+    assert WorkflowBundleRegistry().bundles_dir == expected
+    (tmp_path / "flows" / "bundles").mkdir(parents=True)
+    assert default_workflow_bundles_dir() == (tmp_path / "flows" / "bundles").resolve()
+    assert WorkflowBundleRegistry(tmp_path / "given").bundles_dir == (tmp_path / "given").resolve()

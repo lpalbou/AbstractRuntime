@@ -10,6 +10,75 @@ Unreleased changes live in [`changelog.d/`](changelog.d/README.md), one file per
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-11-28
+
+### Added
+
+- **A failed automation can be edited and turned back on** (`automations/commands.py`). `automation.revise`
+  and `automation.resume` are accepted when the controller ended abnormally (status `failed`, a cancelled
+  controller included). Resume re-arms the trigger from the moment of the resume (no past run is made up),
+  closes the occurrence the controller died on as `failed` with its real reason, quietly (no attention item:
+  nobody is notified or mailed about a weeks-old run), and revives the controller at `read_definition` (the
+  unarchive revival, generalized), so a revision made while failed applies. A retried old resume command id
+  never revives an automation that failed again later (each resume revives at most once:
+  `revived_by_command`). A failed automation with nothing left to run is refused: an exhausted schedule, or a
+  one-shot whose only occurrence is the stranded one (running it again would make up a past run). New helpers
+  for hosts: `resumable(run)` and `stopped_facts(run, workflow_registry=, run_store=)` (typed facts: when it
+  stopped, the run it was starting, a typed cause, the raw error as `detail`; hosts word them). The closed run's
+  `error` is plain ("This run could not start because of a problem on this computer.") and the controller's error is kept
+  verbatim as `error_detail`.
+- **An occurrence row carries its own `task`** (`automations/service.py`, `list_occurrences` and
+  `latest_occurrence`): the task as the person wrote it for that run (the definition's prompt at the revision the
+  run was admitted under, so a later edit does not rewrite older runs; `""` when the target takes no prompt).
+  `user_turn` is unchanged (the framed input: the trigger line, then the task).
+- **A stopped automation never shows the run it died on as running** (`automations/service.py`). When the
+  controller is failed/cancelled and its pending occurrence's run was never created, `list_occurrences` and
+  `latest_occurrence` serve that occurrence as `status: failed`, `not_started: true`, `error` = a plain sentence, `error_detail` = the
+  controller's own error, `finished_at` = when its last record was decided. Derived at read time; nothing is
+  written (`stranded_occurrence_index`).
+- **`automation.completed` records a failed occurrence's reason as `error`**, and occurrence rows
+  (`list_occurrences`, `latest_occurrence`) carry it.
+
+### Changed
+
+- **A failure never turns an automation off** (`automations/controller.py`, `automations/commands.py`; operator
+  ruling 2026-11-28: "only a user decides when an automation is started, paused, stopped or archived"). Whatever goes
+  wrong with one run (its workflow is not installed or not allowed, its inputs cannot be read, it cannot be prepared
+  or started, its record is missing) fails THAT run with a plain reason (the technical text is kept beside it as
+  `error_detail`), and the automation tries again at its next scheduled time, with no one having to do anything. A
+  run whose workflow is missing no longer pauses the automation (`pause_cause` is gone).
+- **An automation that stopped on an error comes back by itself** (`revive_dead_controller`,
+  `recover_stopped_automations`). When its controller run ends failed (a crash, a fault of the computer), the host
+  brings it back. What it was doing is shown: a run that had finished gets its real outcome, a run still going is
+  followed to its end, a run that could not start is shown failed (`not_started`), and a run that was due when it
+  died is recorded failed (once per death), with its attention item when the death is seen while the host runs and
+  quietly when it is found at start-up (it may be weeks old). Its schedule is re-armed from the moment it died (an
+  `automation.recovered` record), like after a downtime: a time missed meanwhile runs once when it is back (missed
+  times coalesce; an email or feed automation keeps its place in its mail, so the mail it was reading when it died
+  and the mail that arrived meanwhile are admitted when it is next woken, none skipped, none twice; it waits for the
+  next mail, never retries in a loop), then its normal times; one that fails at every attempt
+  tries once per scheduled time. One a person stopped (`cancel_run`), paused or archived stays so; a finished schedule
+  ends. A run that cannot start because of the computer now reads "This run could not start because of a problem on
+  this computer.", the technical text beside it.
+- **The bundles folder is a parameter, never an environment variable** (`workflow_bundle/registry.py`).
+  `default_workflow_bundles_dir()` no longer reads `ABSTRACTFRAMEWORK_WORKFLOWS_DIR`, `ABSTRACTFLOW_PUBLISH_DIR` or
+  `ABSTRACTFLOW_FLOWS_DIR` (breaking for anyone who set them): pass the folder as `WorkflowBundleRegistry(bundles_dir=...)`.
+  Without one, a registry still uses `./flows/bundles/` when it exists, else `~/.abstractframework/workflows/`.
+
+### Fixed
+
+- **A run whose workflow cannot be started fails that run, never the automation**
+  (`automations/controller.py`, `core/runtime.py`). Three automations died on 2026-11-07 when the workflow
+  version they pin could not be found by the gateway: the dispatch effect failed ("Workflow '…@0.0.9:…' not found in registry")
+  and took the whole controller down, leaving "Run #38 running" forever. The dispatch now opts into the
+  runtime's one failure absorption (`_absorb_failure`), and `START_SUBWORKFLOW` types why a child could not
+  start in the failed outcome's `error_details` (`start_failure`: `workflow_not_found`, `inputs_unresolvable`;
+  hosts add `workflow_not_allowed`), which the absorbed result now carries as `details`. `record_outcome` decides
+  from that code (the three are not retryable, so the reason is clean): the run fails ONCE, no retry, one
+  attention item, with a reason a person can act on ("This run could not start: its workflow (…) is no longer
+  installed. Edit the automation to choose a workflow that is installed."). The automation stays active and its
+  next scheduled time tries again (see "A failure never turns an automation off").
+
 ## [0.21.0] - 2026-11-25
 
 ### Added

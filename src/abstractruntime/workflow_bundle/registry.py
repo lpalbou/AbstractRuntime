@@ -71,25 +71,12 @@ def _try_parse_semver(v: str) -> Optional[Tuple[int, int, int]]:
 
 
 def default_workflow_bundles_dir() -> Path:
-    """Resolve the default bundles directory for `.flow` bundles.
+    """The bundles directory of a registry built without one (`WorkflowBundleRegistry(None)`).
 
-    Priority:
-    1) `ABSTRACTFRAMEWORK_WORKFLOWS_DIR` (shared/cross-package)
-    2) `ABSTRACTFLOW_PUBLISH_DIR` (authoring host publish)
-    3) `ABSTRACTFLOW_FLOWS_DIR` (legacy)
-    4) repo/dev fallback: `./flows/bundles/` if it exists
-    5) user default: `~/.abstractframework/workflows/`
+    The folder is a parameter of the caller (`bundles_dir=`); no environment variable is read.
+    Without it: `./flows/bundles/` when it exists (a source checkout), else
+    `~/.abstractframework/workflows/`.
     """
-    env_candidates = (
-        "ABSTRACTFRAMEWORK_WORKFLOWS_DIR",
-        "ABSTRACTFLOW_PUBLISH_DIR",
-        "ABSTRACTFLOW_FLOWS_DIR",
-    )
-    for name in env_candidates:
-        v = os.getenv(name)
-        if isinstance(v, str) and v.strip():
-            return Path(v.strip()).expanduser().resolve()
-
     dev = Path("flows") / "bundles"
     if dev.exists() and dev.is_dir():
         return dev.resolve()

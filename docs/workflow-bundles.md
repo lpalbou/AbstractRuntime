@@ -58,7 +58,7 @@ print([ep.flow_id for ep in b.manifest.entrypoints])
 - default directory resolution: `default_workflow_bundles_dir()` (`src/abstractruntime/workflow_bundle/registry.py`)
 - resolve `bundle_id[@version]` and entrypoints (`resolve_bundle`, `resolve_entrypoint`)
 
-Default directory resolution checks `ABSTRACTFRAMEWORK_WORKFLOWS_DIR`, then AbstractFlow authoring env names, then `./flows/bundles/`, then `~/.abstractframework/workflows/`. Hosts with Gateway-specific flow settings should pass `bundles_dir` explicitly or translate them to the shared framework env name before constructing the registry.
+The folder is a parameter of the caller: `WorkflowBundleRegistry(bundles_dir=...)`. No environment variable is read. A registry built without one uses `./flows/bundles/` when it exists, else `~/.abstractframework/workflows/`.
 
 ## VisualFlow multi-entry fan-in
 

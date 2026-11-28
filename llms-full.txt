@@ -5169,8 +5169,9 @@ outcome; a run still going is waited for again; a run admitted but not started i
 `not_started`; a run that was due but not yet admitted is recorded failed, `not_started`, once per death, with
 its attention item when seen while the host runs, quietly when found at start-up), the trigger is re-armed from the DEATH (an `automation.recovered` decision keyed by the death time), as a
 live automation is after downtime: one time missed while it was dead runs once as soon as it is back (missed
-times coalesce, never one run each) and event triggers admit what arrived since the death when next woken (one that
-died while reading its events waits for its next event: never a loop); then its normal
+times coalesce, never one run each); an event trigger keeps its place in its events, so what it was reading when it
+died and what arrived since are admitted when it is next woken, none skipped, none twice (it waits for its next
+event: never a loop); then its normal
 times. A death at T re-arms to the first time after T, so a controller that fails at every attempt makes one
 attempt per scheduled time. A cancelled controller (`cancel_run`, a person's stop) is never brought back, nor is an archived
 one; a paused one comes back paused; a finished schedule ends.

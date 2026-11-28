@@ -499,7 +499,14 @@ def revive_dead_controller(runtime: Any, run: Any, *, now: Optional[str] = None,
             # It died while attempting a run it had not admitted yet: that attempt is a failed run.
             _record_unstarted_run(turn, died_at=died_at, error=error, quiet=quiet)
         definition = definition_of(current)
-        rearmed = _rearmed(definition, state_of(current), now=died_at)
+        binding = definition["trigger"]
+        if pending is None and adapter_kind(get_trigger_adapter(binding["source_id"], binding["source_version"])) == "event":
+            # It died while reading its events (an email, a feed, a webhook): its cursor stays as it is, so
+            # what it was reading is still a candidate at its next wake (re-arming would skip it). One
+            # attempt per wake: it waits for its next event (no deadline, below).
+            rearmed: Dict[str, Any] = {}
+        else:
+            rearmed = _rearmed(definition, state_of(current), now=died_at)
         commit_decision(
             current,
             run_store=runtime.run_store,

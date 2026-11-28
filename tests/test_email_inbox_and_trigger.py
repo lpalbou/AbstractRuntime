@@ -778,3 +778,51 @@ def test_an_email_automation_that_dies_reading_its_events_never_loops(tmp_path, 
     wake(rt, aid)
     drive(rt, aid)
     assert len(children(rt, aid)) == 1 and deaths == 2
+
+
+def test_the_mail_a_dying_attempt_was_reading_is_admitted_at_the_next_wake(tmp_path, ca, monkeypatch):
+    """A mail appended at 00:59, the controller dies reading it at 01:00 and comes back; a second
+    mail at 01:30: at the next wake BOTH are admitted, in order, none twice (its cursor is kept,
+    never re-armed past what it was reading)."""
+    from automation_harness import wake
+    from abstractruntime.automations import controller as controller_mod
+    from abstractruntime.automations.commands import revive_dead_controller
+    from abstractruntime.core.models import RunStatus
+
+    rt, feeder, ctx = _plane(tmp_path, ca)
+    clock = Clock(monkeypatch)
+    aid = _email_automation(rt, clock, config={"uses_model": False})
+    drive(rt, aid)
+
+    def mail(uid, subject, at):
+        payload = {"kind": "email", "account_ref": REF, "folder": "INBOX", "uidvalidity": 7, "uid": uid,
+                   "from_address": "a@example.test", "subject": subject, "body_text": "x", "attachments": []}
+        rt.event_inbox.append(stream=f"email:{REF}:INBOX", event_id=email_event_id(REF, "INBOX", 7, uid), payload=payload,
+                              appended_at=at)
+
+    mail(1, "at 00:59", "2026-01-01T00:59:00+00:00")
+    clock.set("2026-01-01T01:00:00+00:00")
+    real_admit = controller_mod.admit
+
+    def dying_admit(turn):
+        raise controller_mod.ControllerSeamError("trigger wait kind 'weird' is not supported by the v1 controller")
+
+    monkeypatch.setattr(controller_mod, "admit", dying_admit)
+    wake(rt, aid)
+    with pytest.raises(controller_mod.ControllerSeamError):
+        drive(rt, aid)
+    run = rt.run_store.load(aid)
+    run.status, run.error, run.updated_at = RunStatus.FAILED, "ControllerSeamError: weird", clock.now
+    rt.run_store.save(run)
+    assert revive_dead_controller(rt, aid, now=clock.now) is True
+    assert rt.run_store.load(aid).waiting.until is None  # waits for its next mail: no loop
+    monkeypatch.setattr(controller_mod, "admit", real_admit)  # healed
+    clock.set("2026-01-01T01:30:00+00:00")
+    mail(2, "at 01:30", "2026-01-01T01:30:00+00:00")
+    wake(rt, aid)
+    drive(rt, aid)
+    clock.set("2026-01-01T02:00:00+00:00")
+    wake(rt, aid)
+    drive(rt, aid)
+    subjects = [e["subject"] for x in SEEN_INPUTS for e in x["trigger"]["emails"]]
+    assert subjects == ["at 00:59", "at 01:30"]

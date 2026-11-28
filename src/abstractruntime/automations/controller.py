@@ -31,6 +31,12 @@ from typing import Any, Dict, Optional, Sequence
 
 from ..core.models import Effect, EffectType, RunState, RunStatus
 from ..core.run_origin import ORIGIN_KEY, origin_for
+from ..core.runtime import (
+    START_FAILURE_INPUTS_UNRESOLVABLE,
+    START_FAILURE_KEY,
+    START_FAILURE_WORKFLOW_NOT_ALLOWED,
+    START_FAILURE_WORKFLOW_NOT_FOUND,
+)
 from ..triggers.cloudevents import ensure_cloudevent_attributes, to_cloudevent
 from ..triggers.manual import manual_event_id
 from ..triggers.protocol import format_timestamp, parse_timestamp
@@ -996,6 +1002,10 @@ def dispatch(turn: Turn) -> Effect:
         "run_id": pending["run_id"],
         "async": True,
         "wait": True,
+        # The runtime's one failure absorption: a failed dispatch lands in DISPATCH_RESULT_KEY
+        # (`absorbed_failure` + its typed `details`) and the controller goes on to
+        # `record_outcome`, which fails THIS occurrence when the child could not start.
+        "_absorb_failure": True,
     }
     if held_keys:
         payload["resolve_vars"] = sorted(held_keys)
@@ -1005,8 +1015,13 @@ def dispatch(turn: Turn) -> Effect:
 # --- record_outcome ------------------------------------------------------------------------------
 
 
-def complete_occurrence(turn: Turn, *, status: str, outcome: Optional[Dict[str, Any]], node_id: str) -> Dict[str, Any]:
-    """The single `automation.completed` decision (and attention allocation) of an occurrence."""
+def complete_occurrence(turn: Turn, *, status: str, outcome: Optional[Dict[str, Any]], node_id: str,
+                        quiet: bool = False, extra_state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """The single `automation.completed` decision (and attention allocation) of an occurrence.
+
+    A failed one records its reason as `error`. `quiet`: no attention item (nobody is notified
+    or mailed), for an occurrence closed long after the fact (`commands._revive`). `extra_state`:
+    more state set by the same decision (a pause with its cause)."""
     definition, state = turn.definition, turn.state
     pending = state["pending_occurrence"]
     attention = None
@@ -1028,7 +1043,7 @@ def complete_occurrence(turn: Turn, *, status: str, outcome: Optional[Dict[str, 
         if notify is not None:
             seq += 1
             attention = {"kind": "notify", "seq": seq, **notify}
-    elif status == "failed":
+    elif status == "failed" and not quiet:
         seq += 1
         body = str((outcome or {}).get("error") or "The occurrence failed.")  # whole (root ADR 0054)
         attention = {"kind": "failure", "seq": seq, "title": f"{definition['title']} failed", "body": body}
@@ -1057,12 +1072,42 @@ def complete_occurrence(turn: Turn, *, status: str, outcome: Optional[Dict[str, 
             "finished_at": turn.now,
             "notify": notify,
             "attention": attention,
+            **({"error": str((outcome or {}).get("error") or "The occurrence failed.")} if status == "failed" else {}),
+            # The raw technical text behind a plain `error`, when the caller has one (`commands._revive`).
+            **({"error_detail": str(outcome["error_detail"])} if status == "failed" and (outcome or {}).get("error_detail") else {}),
         },
         # A one-shot automation (a wake, backlog 1045) ends after its occurrence, whatever its source.
         state={"pending_occurrence": None, "last_outcome": last_outcome, "attention_seq": seq,
-               **({"exhausted": True} if definition.get("one_shot") else {})},
+               **({"exhausted": True} if definition.get("one_shot") else {}), **(extra_state or {})},
         node_id=node_id,
     )
+
+
+# `state[PAUSE_CAUSE_KEY]`: why the CONTROLLER paused the automation (`{code, workflow_id, run_id,
+# index, at}`, `code` a START_FAILURE_* code), recorded by the decision that failed the run;
+# a resume clears it. Hosts word it (the gateway's `paused_reason`).
+PAUSE_CAUSE_KEY = "pause_cause"
+PAUSING_START_FAILURES = (START_FAILURE_WORKFLOW_NOT_FOUND, START_FAILURE_WORKFLOW_NOT_ALLOWED)
+
+
+def workflow_not_installed_reason(workflow_id: Any) -> str:
+    return (
+        f"This run could not start: its workflow ({workflow_id}) is no longer installed. "
+        "Edit the automation to choose a workflow that is installed."
+    )
+
+
+def start_failure_reason(details: Dict[str, Any], *, message: str) -> str:
+    """The failed attempt's reason, decided by the typed `details.start_failure` (never the text)."""
+    code = details.get(START_FAILURE_KEY)
+    workflow_id = details.get("workflow_id") or "?"
+    if code == START_FAILURE_WORKFLOW_NOT_FOUND:
+        return workflow_not_installed_reason(workflow_id)
+    if code == START_FAILURE_WORKFLOW_NOT_ALLOWED:
+        return f"This run could not start: {message}. Edit the automation to choose another workflow."
+    if code == START_FAILURE_INPUTS_UNRESOLVABLE:
+        return f"This run could not start: its inputs could not be read ({message})."
+    return f"This run could not start: {message}"
 
 
 def record_outcome(turn: Turn) -> str:
@@ -1082,16 +1127,42 @@ def record_outcome(turn: Turn) -> str:
             f"START_SUBWORKFLOW started {delivered.get('sub_run_id')} instead of the deterministic "
             f"occurrence id {pending['run_id']}: this runtime ignores START_SUBWORKFLOW.payload.run_id"
         )
-    child = turn.run_store.load(pending["run_id"])
-    if child is None:
-        raise ControllerSeamError(f"occurrence run {pending['run_id']} does not exist after dispatch")
-    if child.status not in TERMINAL:
-        return "dispatch"
-    outcome = normalize_occurrence_output(child, artifact_store=turn.artifact_store)
-    if outcome["success"]:
-        complete_occurrence(turn, status="completed", outcome=outcome, node_id="record_outcome")
+    absorbed = delivered.get("absorbed_failure") if isinstance(delivered, dict) else None
+    if absorbed is not None:
+        details = delivered.get("details") if isinstance(delivered.get("details"), dict) else {}
+        if not details.get(START_FAILURE_KEY):
+            # Not a child that could not start (no registry, a store or identity error...):
+            # a host fault, not this occurrence's; the controller fails loudly, as before.
+            raise ControllerSeamError(f"the occurrence could not be dispatched: {absorbed}")
+        # The attempt never started: the run fails ONCE (retrying cannot heal it: the same frozen
+        # target and inputs), with its attention item and a reason the person can act on. When
+        # its workflow is not installed or not allowed, every later run would fail the same way:
+        # the automation is paused in the same decision, with the typed cause
+        # (`PAUSE_CAUSE_KEY`), until the person edits it and turns it back on. Unreadable inputs
+        # belong to this occurrence only (the next one freezes its own): it stays active.
+        outcome: Dict[str, Any] = {"success": False, "error": start_failure_reason(details, message=str(absorbed))}
+        if pending.get("stop_requested"):
+            complete_occurrence(turn, status="cancelled", outcome=outcome, node_id="record_outcome")
+            return "next"
+        extra: Dict[str, Any] = {}
+        if details.get(START_FAILURE_KEY) in PAUSING_START_FAILURES:
+            extra = {"paused": True, PAUSE_CAUSE_KEY: {
+                "code": str(details[START_FAILURE_KEY]), "workflow_id": str(details.get("workflow_id") or ""),
+                "run_id": pending["run_id"], "index": int(pending["index"]), "at": turn.now}}
+        complete_occurrence(turn, status="failed", outcome=outcome, node_id="record_outcome", extra_state=extra)
         return "next"
-    if child.status == RunStatus.CANCELLED or pending.get("stop_requested"):
+    else:
+        child = turn.run_store.load(pending["run_id"])
+        if child is None:
+            raise ControllerSeamError(f"occurrence run {pending['run_id']} does not exist after dispatch")
+        if child.status not in TERMINAL:
+            return "dispatch"
+        outcome = normalize_occurrence_output(child, artifact_store=turn.artifact_store)
+        if outcome["success"]:
+            complete_occurrence(turn, status="completed", outcome=outcome, node_id="record_outcome")
+            return "next"
+        cancelled = child.status == RunStatus.CANCELLED or bool(pending.get("stop_requested"))
+    if cancelled:
         complete_occurrence(turn, status="cancelled", outcome=outcome, node_id="record_outcome")
         return "next"
     retry = pending.get("retry") or {"max_attempts": 1}
@@ -1184,6 +1255,8 @@ def next_fire_at(run: RunState, *, now: Optional[str] = None) -> Optional[str]:
 
 
 __all__ = [
+    "PAUSE_CAUSE_KEY",
+    "PAUSING_START_FAILURES",
     "ControllerSeamError",
     "adapter_delivers_untrusted",
     "adapter_kind",

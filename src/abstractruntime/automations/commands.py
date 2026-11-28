@@ -18,7 +18,10 @@ Semantics:
   waiting in retry backoff is cancelled (quiet), and a scheduled attempt that
   fails while paused completes `failed` without a retry. run_now stays allowed
   (a manual occurrence started while paused keeps its retries).
-- resume: re-arms the trigger at the first tick after now; never fires.
+- resume: re-arms the trigger at the first tick after now; never fires. On a
+  `failed` automation (its controller ended abnormally) it also closes the
+  occurrence the controller died on and revives the controller (`_revive`).
+- revise is accepted on a `failed` automation too (applied when it is resumed).
 - run_now: records `manual_pending` (admitted at the controller's next
   boundary); rejected `automation_busy` while an occurrence or a manual run is
   pending, `invalid_state` when archived or exhausted. No queue.
@@ -54,6 +57,7 @@ from .ledger import (
     record_payload,
     state_of,
 )
+from .controller import PAUSE_CAUSE_KEY
 from .models import AutomationError, revise_definition, trigger_changed, trigger_state_of, wake_wait_key
 
 AUTOMATION_COMMAND_TYPES = (
@@ -97,6 +101,9 @@ def _decide(
             field="expected_revision",
         )
     terminal = run.status in (RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED)
+    # The controller itself ended abnormally (status `failed`): it can be revised, and resumed
+    # (revived from now, `_revive`). A completed one (exhausted) cannot.
+    stopped = run.status in (RunStatus.FAILED, RunStatus.CANCELLED)
 
     if command_type == "automation.pause":
         if archived or terminal:
@@ -110,14 +117,15 @@ def _decide(
         return {"delta": {"state": pause_state}}
 
     if command_type == "automation.resume":
-        if archived or terminal:
+        if archived or (terminal and not stopped):
             return _reject("invalid_state", "An archived or finished automation cannot be resumed.")
-        if not state.get("paused"):
+        if not state.get("paused") and not stopped:
             return {"delta": {}}
-        binding = definition["trigger"]
-        adapter = get_trigger_adapter(binding["source_id"], binding["source_version"])
-        rearmed = adapter.rearm(binding, state=trigger_state_of(state), now=now)
-        return {"delta": {"state": {**rearmed, "paused": False}}}
+        rearmed = _rearmed(definition, state, now=now)
+        if stopped and _nothing_left(definition, state, rearmed):
+            return _reject("invalid_state", "This automation has nothing left to run (its schedule is over); it cannot be turned back on.")
+        # The controller's own pause cause (a run whose workflow could not start) ends with it.
+        return {"delta": {"state": {**rearmed, "paused": False, PAUSE_CAUSE_KEY: None}}}
 
     if command_type == "automation.run_now":
         if archived or terminal or state.get("exhausted"):
@@ -146,7 +154,7 @@ def _decide(
         return {"delta": delta_u}
 
     if command_type == "automation.revise":
-        if archived or terminal:
+        if archived or (terminal and not stopped):
             return _reject("invalid_state", "An archived or finished automation cannot be revised.")
         try:
             new_def = revise_definition(definition, payload.get("changes"), automation_id=run.run_id, now=now)
@@ -177,6 +185,92 @@ def _decide(
     return _reject("invalid_request", f"unknown automation command type {command_type!r}", field="type")
 
 
+def _rearmed(definition: Dict[str, Any], state: Dict[str, Any], *, now: str) -> Dict[str, Any]:
+    binding = definition["trigger"]
+    adapter = get_trigger_adapter(binding["source_id"], binding["source_version"])
+    return dict(adapter.rearm(binding, state=trigger_state_of(state), now=now))
+
+
+def _nothing_left(definition: Dict[str, Any], state: Dict[str, Any], rearmed: Dict[str, Any]) -> bool:
+    """A stopped automation with nothing left to run: its schedule is over (now, or once re-armed
+    from now), or it is a one-shot whose only occurrence was already admitted (the stranded one:
+    closing it ends the automation, and running it again would make up a past run)."""
+    if state.get("exhausted") or rearmed.get("exhausted"):
+        return True
+    return bool(definition.get("one_shot")) and state.get("pending_occurrence") is not None
+
+
+def resumable(run: Any, *, now: Optional[str] = None) -> bool:
+    """True when `automation.resume` would be applied to this automation now (summaries list
+    `resume` exactly when it is): paused, or stopped (`failed`) with something left to run."""
+    definition, state = definition_of(run), state_of(run)
+    if definition.get("archived_at") or run.status == RunStatus.COMPLETED:
+        return False
+    if run.status in (RunStatus.FAILED, RunStatus.CANCELLED):
+        return not _nothing_left(definition, state, _rearmed(definition, state, now=now or _now()))
+    return bool(state.get("paused"))
+
+
+# `stopped_facts(...)["cause"]` values (typed facts, never read from error text).
+STOPPED_CAUSE_FLOW_NOT_INSTALLED = "flow_not_installed"
+
+
+def stopped_facts(run: Any, *, workflow_registry: Any, run_store: Any = None) -> Optional[Dict[str, Any]]:
+    """What a person needs to know about an automation whose controller stopped, as typed facts
+    (None when it did not stop); hosts word them (the gateway's `failed_reason`):
+
+    - `at`: when the controller stopped (its run's `updated_at`, which only the controller's own
+      steps move; commands applied while it is stopped do not);
+    - `run_index` / `run_started`: the occurrence it was working on, if one is pending, and
+      whether that occurrence's run exists (False: it was being started);
+    - `cause`: `STOPPED_CAUSE_FLOW_NOT_INSTALLED` when the occurrence it died on was dispatched,
+      never started, and names a workflow the registry does not hold NOW; else None (an older
+      record's error text is never classified);
+    - `detail`: the controller's stored error, verbatim (for a technical-details view).
+    """
+    if run.status not in (RunStatus.FAILED, RunStatus.CANCELLED):
+        return None
+    pending = state_of(run).get("pending_occurrence")
+    run_index = run_started = None
+    if isinstance(pending, dict):
+        run_index = int(pending["index"])
+        run_started = pending.get("phase") == "backoff" or (
+            pending.get("phase") == "dispatched" and run_store is not None
+            and run_store.load(str(pending.get("run_id"))) is not None)
+    missing = _missing_workflow_of_stranded(run, run_store=run_store, workflow_registry=workflow_registry)
+    return {
+        "at": run.updated_at,
+        "run_index": run_index,
+        "run_started": run_started,
+        "cause": STOPPED_CAUSE_FLOW_NOT_INSTALLED if missing else None,
+        "detail": str(run.error) if run.error else None,
+    }
+
+
+def stranded_run_error(facts: Optional[Dict[str, Any]], *, finished: bool = False) -> str:
+    """The plain reason of the occurrence a stopped controller died on (no error text: the
+    controller's own error is `facts["detail"]`, served beside it)."""
+    if (facts or {}).get("cause") == STOPPED_CAUSE_FLOW_NOT_INSTALLED:
+        return "This run did not start because its flow is not installed."
+    if finished:
+        return "This run did not finish because the automation stopped."
+    return "This run did not start because the automation stopped."
+
+
+def _missing_workflow_of_stranded(run: Any, *, run_store: Any, workflow_registry: Any) -> Optional[str]:
+    """The workflow id of the stranded occurrence when it was dispatched, has no child run
+    (checked when `run_store` is given) and the registry does not hold it; else None."""
+    pending = state_of(run).get("pending_occurrence")
+    if not isinstance(pending, dict) or pending.get("phase") != "dispatched" or workflow_registry is None:
+        return None
+    workflow_id = (pending.get("prepared") or {}).get("workflow_id")
+    if not workflow_id or workflow_registry.get(workflow_id) is not None:
+        return None
+    if run_store is not None and run_store.load(str(pending["run_id"])) is not None:
+        return None
+    return str(workflow_id)
+
+
 def command_digest(type: str, payload: Optional[Dict[str, Any]], expected_revision: Optional[int]) -> str:
     """`sha256:<hex>` of the whole command, recorded with its result so a reused
     `command_id` is recognized only for the SAME command."""
@@ -201,7 +295,7 @@ def _cancel_tree(runtime: Any, run_id: str) -> None:
             runtime.cancel_run(rid, reason="Stopped by automation.stop_current", cancelled_by="command")
 
 
-def _follow_ups(runtime: Any, automation_id: str, command_type: str) -> None:
+def _follow_ups(runtime: Any, automation_id: str, command_type: str, *, decision: Dict[str, Any]) -> None:
     """Idempotent effects of an applied command (re-run on replay)."""
     from ..core.runtime import StaleResumeError
     from .bundle import controller_workflow_spec
@@ -234,7 +328,9 @@ def _follow_ups(runtime: Any, automation_id: str, command_type: str) -> None:
                 pass  # the host resumed it first
         return
     if command_type == "automation.unarchive":
-        _revive_unarchived(runtime, run, state)
+        _revive(runtime, run, state, command_type=command_type, decision=decision)
+        return
+    if command_type == "automation.resume" and _revive(runtime, run, state, command_type=command_type, decision=decision):
         return
     # Every other command changes what the idle controller should do: wake it.
     if run.status == RunStatus.WAITING and run.waiting is not None and run.waiting.wait_key == wake_wait_key(automation_id):
@@ -250,24 +346,78 @@ def _follow_ups(runtime: Any, automation_id: str, command_type: str) -> None:
             pass  # woken by someone else; the controller re-reads state anyway
 
 
-def _revive_unarchived(runtime: Any, run: Any, state: Dict[str, Any]) -> None:
-    """A controller that ENDED because it was archived restarts at `read_definition`.
+def _revive(runtime: Any, run: Any, state: Dict[str, Any], *, command_type: str, decision: Dict[str, Any]) -> bool:
+    """An ENDED controller restarts at `read_definition`; True when it was revived.
 
-    Condition-based (re-run on replay, and by any later unarchive): only a
-    `completed` controller that is no longer archived, not exhausted, and
-    paused. The host drives the RUNNING run like any other; it parks on its
-    wake wait because the automation is paused.
+    Condition-based (re-run on replay, and by any later command), never on an archived one:
+    - unarchive: a `completed` controller that ended because it was archived, not exhausted,
+      and paused; it parks on its wake wait because the automation is paused.
+    - resume: a controller that ended abnormally (`failed`/`cancelled`, the automation reads
+      `failed`) and is not paused (the resume's decision lifted the pause and re-armed the
+      trigger from now, so no past tick fires), and that resume has never revived it
+      (`REVIVED_BY_KEY`, written with the revival): a retried OLD resume never revives an
+      automation that failed again later, decisions in between or not; a replay after a crash
+      before the revival was saved still revives. The occurrence it died on is closed first,
+      quietly (`_close_stranded_occurrence`), so nothing is left "running".
+    The host drives the RUNNING run like any other; the controller activates the latest
+    revision at `read_definition` (a revise made while it was failed applies).
     """
-    if run.status != RunStatus.COMPLETED or definition_of(run).get("archived_at"):
-        return
-    if state.get("exhausted") or not state.get("paused"):
-        return
+    if definition_of(run).get("archived_at"):
+        return False
+    if command_type == "automation.unarchive":
+        if run.status != RunStatus.COMPLETED or state.get("exhausted") or not state.get("paused"):
+            return False
+    elif command_type == "automation.resume":
+        if run.status not in (RunStatus.FAILED, RunStatus.CANCELLED) or state.get("paused"):
+            return False
+        if decision["command_id"] in (state.get(REVIVED_BY_KEY) or []):
+            return False
+        _close_stranded_occurrence(runtime, run, state, now=str(decision["at"]))
+        st = state_of(run)
+        st[REVIVED_BY_KEY] = [*(st.get(REVIVED_BY_KEY) or []), decision["command_id"]]
+    else:
+        return False
     run.status = RunStatus.RUNNING
     run.current_node = "read_definition"
     run.waiting = None
     run.output = None
     run.error = None
+    temp = run.vars.get("_temp")
+    if isinstance(temp, dict):
+        temp.pop("automation_dispatch", None)  # a stale delivery must never meet the next occurrence
     runtime.run_store.save(run)
+    return True
+
+
+# `state[REVIVED_BY_KEY]`: the command ids of the resumes that revived this stopped controller
+# (each at most once; saved with the revival itself, like the run status it changes).
+REVIVED_BY_KEY = "revived_by_command"
+
+
+def _close_stranded_occurrence(runtime: Any, run: Any, state: Dict[str, Any], *, now: str) -> None:
+    """Complete the occurrence a stopped controller died on (one `automation.completed`).
+
+    A dispatched attempt whose child run exists is left to the revived controller: it
+    re-attaches to the child and records its real outcome. Any other pending occurrence
+    (dispatched but never started, admitted, waiting in retry backoff) is completed now,
+    `cancelled` when a stop was asked, else `failed` with a plain reason (`stranded_run_error`)
+    and the controller's own error verbatim as `error_detail`.
+    Quiet: it may be weeks old, nobody is notified or mailed.
+    """
+    from .controller import Turn, complete_occurrence
+
+    pending = state.get("pending_occurrence")
+    if not isinstance(pending, dict):
+        return
+    if pending.get("phase") == "dispatched" and runtime.run_store.load(str(pending["run_id"])) is not None:
+        return
+    facts = stopped_facts(run, workflow_registry=getattr(runtime, "workflow_registry", None), run_store=runtime.run_store)
+    reason = stranded_run_error(facts, finished=pending.get("phase") == "backoff")
+    turn = Turn(run=run, run_store=runtime.run_store, ledger_store=runtime.ledger_store,
+                artifact_store=getattr(runtime, "artifact_store", None), now=now)
+    status = "cancelled" if pending.get("stop_requested") else "failed"
+    complete_occurrence(turn, status=status, outcome={"success": False, "error": reason, "error_detail": (facts or {}).get("detail")},
+                        node_id="command", quiet=True)
 
 
 def _connection_check(runtime: Any, principal: Optional[str]):
@@ -340,6 +490,7 @@ def apply_automation_command(
         existing = find_by_idempotency_key(runtime.ledger_store, automation_id, key)
         if existing is not None:
             recorded = record_payload(existing)
+            decided = recorded
             if recorded.get("command_digest") != digest:
                 # The same id for a DIFFERENT command: never "applied", never recorded.
                 return {
@@ -370,7 +521,7 @@ def apply_automation_command(
             else:
                 fields["status"] = "applied"
                 delta = decision["delta"]
-            commit_decision(
+            decided = commit_decision(
                 run,
                 run_store=runtime.run_store,
                 ledger_store=runtime.ledger_store,
@@ -402,7 +553,8 @@ def apply_automation_command(
                 node_id="command",
                 command_id=command_id,
             )
-        _follow_ups(runtime, automation_id, type)
+        # The recorded decision (its `at` and `state_version`), the same on a replay.
+        _follow_ups(runtime, automation_id, type, decision=decided)
         # The active-consumers index (`automations.consumers`): after the follow-ups, so an
         # unarchive's revived controller (or a replayed command's) is what the rebuild reads.
         invalidate_active_consumers(runtime)
@@ -477,4 +629,11 @@ def record_automation_command_result(
     return {"status": payload["status"], "error": payload.get("error")}
 
 
-__all__ = ["AUTOMATION_COMMAND_TYPES", "apply_automation_command", "record_automation_command_result"]
+__all__ = [
+    "AUTOMATION_COMMAND_TYPES",
+    "apply_automation_command",
+    "stopped_facts",
+    "stranded_run_error",
+    "record_automation_command_result",
+    "resumable",
+]

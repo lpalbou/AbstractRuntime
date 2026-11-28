@@ -57,7 +57,6 @@ from .ledger import (
     record_payload,
     state_of,
 )
-from .controller import PAUSE_CAUSE_KEY
 from .models import AutomationError, revise_definition, trigger_changed, trigger_state_of, wake_wait_key
 
 AUTOMATION_COMMAND_TYPES = (
@@ -124,8 +123,7 @@ def _decide(
         rearmed = _rearmed(definition, state, now=now)
         if stopped and _nothing_left(definition, state, rearmed):
             return _reject("invalid_state", "This automation has nothing left to run (its schedule is over); it cannot be turned back on.")
-        # The controller's own pause cause (a run whose workflow could not start) ends with it.
-        return {"delta": {"state": {**rearmed, "paused": False, PAUSE_CAUSE_KEY: None}}}
+        return {"delta": {"state": {**rearmed, "paused": False}}}
 
     if command_type == "automation.run_now":
         if archived or terminal or state.get("exhausted"):
@@ -253,8 +251,14 @@ def stranded_run_error(facts: Optional[Dict[str, Any]], *, finished: bool = Fals
     if (facts or {}).get("cause") == STOPPED_CAUSE_FLOW_NOT_INSTALLED:
         return "This run did not start because its flow is not installed."
     if finished:
-        return "This run did not finish because the automation stopped."
-    return "This run did not start because the automation stopped."
+        return FAULT_UNFINISHED_REASON
+    return FAULT_NOT_STARTED_REASON
+
+
+# Plain reasons of a run a fault of the computer kept from starting / finishing (no "stopped": a
+# failure never stops an automation); the technical text is the run's `error_detail`.
+FAULT_NOT_STARTED_REASON = "This run could not start because of a problem on this computer."
+FAULT_UNFINISHED_REASON = "This run could not finish because of a problem on this computer."
 
 
 def _missing_workflow_of_stranded(run: Any, *, run_store: Any, workflow_registry: Any) -> Optional[str]:
@@ -416,8 +420,208 @@ def _close_stranded_occurrence(runtime: Any, run: Any, state: Dict[str, Any], *,
     turn = Turn(run=run, run_store=runtime.run_store, ledger_store=runtime.ledger_store,
                 artifact_store=getattr(runtime, "artifact_store", None), now=now)
     status = "cancelled" if pending.get("stop_requested") else "failed"
-    complete_occurrence(turn, status=status, outcome={"success": False, "error": reason, "error_detail": (facts or {}).get("detail")},
+    complete_occurrence(turn, status=status, outcome={"success": False, "error": reason, "error_detail": (facts or {}).get("detail"),
+                                                      "not_started": pending.get("phase") != "backoff"},
                         node_id="command", quiet=True)
+
+
+# --- the host brings a dead controller back (R3) -------------------------------------------------
+
+
+def revive_dead_controller(runtime: Any, run: Any, *, now: Optional[str] = None) -> bool:
+    """Bring back an automation whose controller run ENDED `failed` (a crash, a host fault, an
+    effect that was not absorbed); True when it was brought back. A failure never ends an
+    automation: only a person's command does (pause, archive; a `cancel_run` ends it CANCELLED,
+    which is never brought back, nor is an archived one).
+
+    What it was doing when it died is settled first, so a person sees it:
+    - a run it had started that already finished: closed from its real outcome;
+    - a run it had started that is still going: kept, and the controller waits for it again (its
+      `subworkflow:<run id>` wait, as `dispatch` parks), so its end is recorded when it comes;
+    - a run it had admitted but not started: closed quietly as failed, `not_started`, with a plain
+      reason and the controller's error as `error_detail` (`_close_stranded_occurrence`);
+    - no run yet, but one was due when it died (a scheduled time had come, or a Run now was
+      asked: it died attempting it): run `next_index` is recorded failed and `not_started`, with
+      its attention item like any failed run. A death while it was only waiting records no run.
+    Then the trigger is re-armed from the DEATH (a recorded `automation.recovered` decision keyed by
+    the death time: a replay re-arms once), as a live automation is after downtime: a time missed
+    while it was dead runs once as soon as it is back (missed times coalesce), never a replay of every
+    one; a death at T re-arms to the first time after T, so a controller that dies at every attempt
+    makes one attempt per scheduled time. Event triggers admit what arrived since the death. Paused
+    stays paused (no deadline); a finished schedule ends (completed). An unknown wait kind raises.
+    One function for both host moments: the runner's start (`recover_stopped_automations`) and the
+    runner's after-tick check. A person's Restart keeps `_revive`.
+    """
+    from ..core.models import WaitState
+    from ..core.runtime import run_mutation_lock
+    from .attention import normalize_occurrence_output
+    from .controller import DISPATCH_RESULT_KEY, ControllerSeamError, Turn, adapter_kind, complete_occurrence
+
+    automation_id = str(getattr(run, "run_id", run))
+    at = now or _now()
+    with run_mutation_lock(automation_id):
+        current = runtime.run_store.load(automation_id)
+        if current is None or current.status != RunStatus.FAILED:
+            return False
+        try:
+            definition_of(current)
+            state_of(current)
+        except LookupError:
+            return False  # not an automation controller
+        reconcile(current, run_store=runtime.run_store, ledger_store=runtime.ledger_store)
+        if definition_of(current).get("archived_at"):
+            return False  # archived stays archived
+        died_at = str(current.updated_at or at)
+        error = current.error
+        turn = Turn(run=current, run_store=runtime.run_store, ledger_store=runtime.ledger_store,
+                    artifact_store=getattr(runtime, "artifact_store", None), now=at)
+        pending = state_of(current).get("pending_occurrence")
+        live_child = None
+        if isinstance(pending, dict) and pending.get("phase") == "dispatched":
+            child = runtime.run_store.load(str(pending["run_id"]))
+            if child is not None and child.status in (RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED):
+                outcome = normalize_occurrence_output(child, artifact_store=turn.artifact_store)
+                status = "completed" if outcome["success"] else (
+                    "cancelled" if child.status == RunStatus.CANCELLED or pending.get("stop_requested") else "failed")
+                complete_occurrence(turn, status=status, outcome=outcome, node_id="recovery")
+            elif child is not None:
+                live_child = child
+            else:
+                _close_stranded_occurrence(runtime, current, state_of(current), now=at)
+        elif isinstance(pending, dict):
+            _close_stranded_occurrence(runtime, current, state_of(current), now=at)
+        elif _attempt_was_due(definition_of(current), state_of(current), died_at):
+            # It died while attempting a run it had not admitted yet: that attempt is a failed run.
+            _record_unstarted_run(turn, died_at=died_at, error=error)
+        definition = definition_of(current)
+        rearmed = _rearmed(definition, state_of(current), now=died_at)
+        commit_decision(
+            current,
+            run_store=runtime.run_store,
+            ledger_store=runtime.ledger_store,
+            name="automation.recovered",
+            key=record_key("automation.recovered", automation_id, died_at),
+            fields={"died_at": died_at, "error": error},
+            delta={"state": rearmed},
+            at=at,
+            node_id="recovery",
+        )
+        state = state_of(current)
+        temp = current.vars.get("_temp")
+        if isinstance(temp, dict):
+            temp.pop("automation_dispatch", None)
+        current.error = None
+        current.output = None
+        binding = definition["trigger"]
+        adapter = get_trigger_adapter(binding["source_id"], binding["source_version"])
+        ended = state.get("exhausted") and state.get("pending_occurrence") is None
+        until: Optional[str] = None
+        if live_child is not None:
+            pass
+        elif state.get("paused") or ended:
+            pass
+        elif adapter_kind(adapter) == "event":
+            until = at  # look at what arrived since the death now
+        else:
+            wait = adapter.prepare(binding, state=trigger_state_of(state), now=at)
+            if wait.get("kind") == "until":
+                until = wait["until"]  # in the past for a time missed while dead: one catch-up now
+            elif wait.get("kind") == "exhausted":
+                ended = state.get("pending_occurrence") is None
+            elif wait.get("kind") != "idle":
+                raise ControllerSeamError(f"trigger wait kind {wait.get('kind')!r} is not supported by the v1 controller")
+        if live_child is not None:
+            current.status = RunStatus.WAITING
+            current.current_node = "dispatch"
+            current.waiting = WaitState(
+                reason=WaitReason.SUBWORKFLOW, wait_key=f"subworkflow:{live_child.run_id}", resume_to_node="record_outcome",
+                result_key=DISPATCH_RESULT_KEY,
+                details={"sub_run_id": live_child.run_id, "sub_workflow_id": live_child.workflow_id, "async": True, "include_traces": False},
+            )
+        elif ended:
+            current.status = RunStatus.COMPLETED  # a finished schedule stays finished
+            current.waiting = None
+            current.current_node = "end"
+        else:
+            current.status = RunStatus.WAITING
+            current.current_node = "wait"
+            current.waiting = WaitState(reason=WaitReason.EVENT, wait_key=wake_wait_key(automation_id), until=until,
+                                        resume_to_node="admit")
+        runtime.run_store.save(current)
+    invalidate_active_consumers(runtime)
+    return True
+
+
+def _attempt_was_due(definition: Dict[str, Any], state: Dict[str, Any], died_at: str) -> bool:
+    """Whether the controller was attempting a run when it died: a Run now was asked, or (a
+    schedule) its trigger's next time had come by the death time. Typed facts only."""
+    from .controller import adapter_kind
+
+    if state.get("manual_pending"):
+        return True
+    if state.get("paused") or state.get("exhausted"):
+        return False
+    binding = definition["trigger"]
+    adapter = get_trigger_adapter(binding["source_id"], binding["source_version"])
+    if adapter_kind(adapter) == "event":
+        return False
+    wait = adapter.prepare(binding, state=trigger_state_of(state), now=died_at)
+    from ..triggers.protocol import parse_timestamp
+
+    return wait.get("kind") == "until" and parse_timestamp(wait["until"], field="until") <= parse_timestamp(died_at, field="died_at")
+
+
+def _record_unstarted_run(turn: Any, *, died_at: str, error: Optional[str]) -> None:
+    """The controller died before admitting a run: record run `next_index` as failed and
+    `not_started` (admitted then completed, one decision each, replay-safe by their keys), with a
+    plain reason, the raw error as `error_detail`, and its attention item like any failed run."""
+    from .controller import PREPARE_ERROR_KEY, complete_occurrence, occurrence_session_kind
+    from .models import occurrence_run_id
+
+    definition, state = turn.definition, turn.state
+    index = int(state.get("next_index") or 1)
+    revision = int(definition["revision"])
+    binding = definition["trigger"]
+    run_id = occurrence_run_id(turn.automation_id, revision=revision, index=index)
+    envelope = {"source_id": binding["source_id"], "source_version": binding["source_version"],
+                "event_id": f"automation:{turn.automation_id}:recovered:{died_at}", "fired_at": died_at, "payload": {}}
+    prepared = {"workflow_id": definition["target"]["workflow_id"], "session_id": run_id,
+                "workspace_root": definition["workspace_root"], "input_data": {}}
+    fault = {"error": FAULT_NOT_STARTED_REASON, "error_detail": str(error or "")}
+    turn.decide(
+        "automation.admitted",
+        index,
+        fields={"run_id": run_id, "index": index, "attempt": 1, "event_id": envelope["event_id"],
+                "trigger_envelope": envelope, "prepared": prepared},
+        state={"pending_occurrence": {
+            "run_id": run_id, "index": index, "attempt": 1, "event_id": envelope["event_id"], "revision": revision,
+            "envelope": envelope, "phase": "admitted", "command_id": None, "prepared": prepared,
+            "retry": copy.deepcopy(definition["policy"]["retry"]), "session_kind": occurrence_session_kind(definition, turn.automation_id),
+            "stop_requested": False, PREPARE_ERROR_KEY: fault}, "next_index": index + 1, "manual_pending": None},
+        node_id="recovery",
+    )
+    complete_occurrence(turn, status="failed", outcome={"success": False, **fault, "not_started": True}, node_id="recovery")
+
+
+def recover_stopped_automations(runtime: Any, *, now: Optional[str] = None) -> list:
+    """`revive_dead_controller` for every automation controller of this runtime's store that
+    ENDED `failed` (the runner calls it when it starts serving a plane). Returns the ids brought
+    back. One that cannot be brought back is logged by its id (one line) and the others go on."""
+    import logging
+
+    from .models import CONTROLLER_WORKFLOW_ID
+
+    revived: list = []
+    rows = runtime.run_store.list_run_index(status=RunStatus.FAILED, workflow_id=CONTROLLER_WORKFLOW_ID, limit=100000)
+    for row in rows:
+        automation_id = str(row["run_id"])
+        try:
+            if revive_dead_controller(runtime, automation_id, now=now):
+                revived.append(automation_id)
+        except Exception as exc:  # noqa: BLE001 - one automation must not keep the others down
+            logging.getLogger(__name__).error("automation %s could not be brought back: %s: %s",
+                                              automation_id, type(exc).__name__, exc)
+    return revived
 
 
 def _connection_check(runtime: Any, principal: Optional[str]):
@@ -632,6 +836,8 @@ def record_automation_command_result(
 __all__ = [
     "AUTOMATION_COMMAND_TYPES",
     "apply_automation_command",
+    "recover_stopped_automations",
+    "revive_dead_controller",
     "stopped_facts",
     "stranded_run_error",
     "record_automation_command_result",

@@ -700,3 +700,29 @@ def test_adapter_never_admits_at_or_before_its_cursor():
     assert admission["state"]["source_state"]["cursor_seq"] == 3
     assert admission["state"]["source_state"]["mail_cursor"] == {"uidvalidity": 9, "last_uid": 2, "folder": "INBOX"}
     assert adapter.prepare(binding, state=state, now=T0) == {"kind": "idle"}  # no events at hand: nothing pending
+
+
+def test_mail_that_arrived_while_the_automation_was_dead_is_admitted_when_it_comes_back(tmp_path, ca, monkeypatch):
+    """An automation whose controller died is re-armed from its death (2026-11-28 ruling, R3):
+    mail that arrived while it was dead is admitted when it comes back, like after a downtime."""
+    from automation_harness import wake
+    from abstractruntime.automations.commands import recover_stopped_automations
+    from abstractruntime.core.models import RunStatus
+
+    rt, feeder, ctx = _plane(tmp_path, ca)
+    clock = Clock(monkeypatch)
+    aid = _email_automation(rt, clock, config={"uses_model": False})
+    drive(rt, aid)
+    run = rt.run_store.load(aid)
+    run.status, run.error, run.updated_at, run.waiting = RunStatus.FAILED, "RuntimeError: crash", "2026-01-01T00:00:01+00:00", None
+    rt.run_store.save(run)
+    payload = {"kind": "email", "account_ref": REF, "folder": "INBOX", "uidvalidity": 7, "uid": 1,
+               "from_address": "a@example.test", "subject": "while dead", "body_text": "x", "attachments": []}
+    rt.event_inbox.append(stream=f"email:{REF}:INBOX", event_id=email_event_id(REF, "INBOX", 7, 1), payload=payload,
+                          appended_at="2026-01-01T00:10:00+00:00")
+    clock.set("2026-01-01T01:00:00+00:00")
+    assert recover_stopped_automations(rt, now=clock.now) == [aid]
+    wake(rt, aid)
+    drive(rt, aid)
+    assert len(children(rt, aid)) == 1
+    assert [[e["subject"] for e in x["trigger"]["emails"]] for x in SEEN_INPUTS] == [["while dead"]]

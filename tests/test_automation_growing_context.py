@@ -72,7 +72,7 @@ def test_growing_occurrences_see_prior_turns(env):
 
 @needs_strict_history
 @pytest.mark.parametrize("env", STORES, indirect=True)
-def test_growing_admission_fails_loudly_when_history_cannot_be_read(env, monkeypatch):
+def test_growing_admission_fails_the_run_when_history_cannot_be_read(env, monkeypatch):
     runtime, clock = env
     aid = create(runtime, clock, mode="growing")
     drive(runtime, aid)
@@ -85,9 +85,15 @@ def test_growing_admission_fails_loudly_when_history_cannot_be_read(env, monkeyp
     from automation_harness import wake
 
     wake(runtime, aid)
-    with pytest.raises(Exception):
-        drive(runtime, aid)
+    state = drive(runtime, aid)
     assert len(children(runtime, aid)) == 1  # no occurrence started without its context
+    # That run fails (its reason, the raw error aside); the automation goes on (2026-11-28 ruling).
+    from abstractruntime.automations.ledger import automation_records
+
+    done = [r["payload"] for r in automation_records(runtime.ledger_store, aid, "automation.completed")][-1]
+    assert (done["index"], done["status"], done["error"]) == (2, "failed", "This run could not be prepared.")
+    assert done["error_detail"] == "RuntimeError: history index unavailable"
+    assert state.status == RunStatus.WAITING and state.waiting.until == "2026-01-01T00:04:00+00:00"
 
 
 @needs_strict_history

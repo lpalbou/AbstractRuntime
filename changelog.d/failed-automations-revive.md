@@ -9,11 +9,8 @@
   hosts add `workflow_not_allowed`), which the absorbed result now carries as `details`. `record_outcome` decides
   from that code (the three are not retryable, so the reason is clean): the run fails ONCE, no retry, one
   attention item, with a reason a person can act on ("This run could not start: its workflow (…) is no longer
-  installed. Edit the automation to choose a workflow that is installed."). When the workflow is not installed or
-  not allowed, the same decision PAUSES the automation with the typed cause in its state (`pause_cause`: code,
-  workflow, run, index, at), so it never fails every tick; resume clears it, nothing is auto-resumed. Unreadable
-  inputs belong to that occurrence only: it stays active. A dispatch failure without a code (no registry, a store
-  or identity error) is a host fault and still fails the controller loudly.
+  installed. Edit the automation to choose a workflow that is installed."). The automation stays active and its
+  next scheduled time tries again (see "A failure never turns an automation off").
 
 ### Added
 
@@ -28,7 +25,7 @@
   one-shot whose only occurrence is the stranded one (running it again would make up a past run). New helpers
   for hosts: `resumable(run)` and `stopped_facts(run, workflow_registry=, run_store=)` (typed facts: when it
   stopped, the run it was starting, a typed cause, the raw error as `detail`; hosts word them). The closed run's
-  `error` is plain ("This run did not start because the automation stopped.") and the controller's error is kept
+  `error` is plain ("This run could not start because of a problem on this computer.") and the controller's error is kept
   verbatim as `error_detail`.
 - **An occurrence row carries its own `task`** (`automations/service.py`, `list_occurrences` and
   `latest_occurrence`): the task as the person wrote it for that run (the definition's prompt at the revision the

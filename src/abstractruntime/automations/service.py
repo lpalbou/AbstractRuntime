@@ -284,6 +284,8 @@ def _fold_occurrence_record(rows: Dict[int, Dict[str, Any]], rec: Mapping[str, A
             error=p.get("error"),
             error_detail=p.get("error_detail"),
         )
+        if p.get("not_started"):
+            row["not_started"] = True
 
 
 def _finish_occurrence_row(runtime: Any, row: Dict[str, Any], controller: Optional[RunState] = None) -> Dict[str, Any]:

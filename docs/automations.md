@@ -402,8 +402,29 @@ flowchart TD
   the occurrence. A failure schedules a retry while attempts remain, and otherwise completes the occurrence as
   `failed`. A cancelled child completes as `cancelled`.
 
-A controller that cannot find a seam it requires (the run and ledger stores on the tick, a child created under the
-deterministic id) fails its step with `ControllerSeamError` instead of continuing.
+A failure never ends an automation (operator ruling 2026-11-28: only a person pauses, stops or archives one).
+Whatever goes wrong with one occurrence fails THAT occurrence, with a plain `error` and the technical text as
+`error_detail`, and the automation tries again at its next scheduled time:
+
+- its workflow is not installed or not allowed, or its inputs cannot be resolved (the typed `start_failure`
+  codes): failed once, no retry inside it;
+- it cannot be prepared at admission (the host's input resolver, a missing artifact store, unreadable growing
+  history) or its frozen inputs cannot be read: failed, nothing is started;
+- its dispatch fails for another reason, its child is started under another id, or its child run is missing: failed
+  through its retry setting.
+
+A broken controller invariant (no run or ledger store on the tick, an event trigger without an event inbox, a
+connection-bound trigger without its connection, an unknown wait kind, a node reached without its pending
+occurrence) still fails the controller's step with `ControllerSeamError`. The host then brings the automation back
+by itself (`commands.revive_dead_controller`; `recover_stopped_automations` when the host starts): what it was doing is settled first (a run it started that already finished is closed from its real
+outcome; a run still going is waited for again; a run admitted but not started is closed quietly as failed,
+`not_started`; a run that was due but not yet admitted is recorded failed, `not_started`, with its attention
+item), the trigger is re-armed from the DEATH (an `automation.recovered` decision keyed by the death time), as a
+live automation is after downtime: one time missed while it was dead runs once as soon as it is back (missed
+times coalesce, never one run each) and event triggers admit what arrived since the death; then its normal
+times. A death at T re-arms to the first time after T, so a controller that fails at every attempt makes one
+attempt per scheduled time. A cancelled controller (`cancel_run`, a person's stop) is never brought back, nor is an archived
+one; a paused one comes back paused; a finished schedule ends.
 
 ### Occurrences
 
@@ -641,8 +662,8 @@ The run records the decision as `_runtime.automation_context = {mode, use_contex
 `use_context: false` in their target, now replay their history without being revised.
 
 Growing history is read at admission and frozen with the occurrence's inputs, so every retry sees the same history.
-It is read strictly: when it cannot be read (a store without a run index, for example), the admission fails instead
-of running the occurrence without its context. History keeps whole turns, newest first, and says so in the oldest
+It is read strictly: when it cannot be read (a store without a run index, for example), that occurrence fails
+instead of running without its context, and the next scheduled time tries again. History keeps whole turns, newest first, and says so in the oldest
 kept message when older turns were dropped. The occurrence run records what was replayed in
 `vars._runtime.session_history` (`replayed_messages`, `replayed_tokens`, `dropped_messages`, `dropped_tokens`,
 `max_tokens`, ...), and the `automation.admitted` record carries the same values in its frozen inputs.
@@ -892,7 +913,8 @@ Retries do not make external effects exactly-once: a target that sends an email 
 | `adopt_legacy_schedule_projection(run)` | a read-only summary of a legacy `scheduled:*` gateway root, marked `legacy: true` with capabilities `pause`, `resume` and `cancel`; legacy roots are never migrated |
 
 Status is, in order of precedence: `archived` (the definition has `archived_at`, whatever state the controller
-ended in), `failed` (the controller run failed, or was cancelled without being archived: it can never run again),
+ended in), `failed` (the controller run failed and the host has not brought it back yet, or it was cancelled without being
+archived),
 `completed` (the controller ended), `paused`, `active`. `get_automation` and `list_automations` share this one rule
 (`automations.models.automation_status`).
 

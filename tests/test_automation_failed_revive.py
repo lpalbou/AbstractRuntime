@@ -1,13 +1,17 @@
-"""Failed automations (automations wave 2026-11-27, spec D v3).
+"""Failed automations (automations wave 2026-11-27; operator ruling 2026-11-28).
 
-- A run whose workflow is not installed (or not allowed) fails ONCE (no retry, one attention item)
-  and the automation is PAUSED with the typed cause, in the same decision: it never fails every
-  tick. A run whose inputs cannot be read fails once and the automation stays active. A dispatch
-  failure without a start-failure code (a host fault) still stops the controller loudly.
-- A `failed` automation (its controller died, as the ones that died on 2026-11-07 when the
-  workflow version they pinned was uninstalled) accepts revise and resume: resume closes the
-  occurrence it died on as failed with the real reason, quietly, revives the controller from now
-  (no past tick fires), and the revision chosen while it was failed applies.
+"An automation is an automation: it's not because it fails that it's not an automation anymore.
+Only a user decides when an automation is started, paused, stopped or archived."
+
+- R1: whatever goes wrong with one run (its workflow not installed or not allowed, its inputs
+  unreadable, a dispatch fault, its record missing) fails THAT run with a plain reason; the
+  automation stays active and the next scheduled time tries again, with no command from anyone.
+- R3: a controller run that nevertheless ENDED failed is brought back by the host
+  (`revive_dead_controller`, `recover_stopped_automations`), armed for its NEXT scheduled time:
+  never an immediate attempt, at most one attempt per scheduled time. Cancelled (a person's
+  `cancel_run`), archived, paused and finished automations keep what a person set.
+- A person's Restart (resume) of a failed automation still closes the run it died on, revives it
+  from now, and applies an edit made while it was failed.
 """
 
 from __future__ import annotations
@@ -22,6 +26,9 @@ from abstractruntime.automations.ledger import automation_records
 from abstractruntime.automations.service import latest_occurrence
 from abstractruntime.core.models import RunStatus
 from abstractruntime.storage.artifacts import artifact_ref
+
+# The remote CI runs `-m basic` (and a focused list): this file belongs to it.
+pytestmark = pytest.mark.basic
 
 STORES = ["json", "sqlite"]
 HOURLY = {"source_id": "schedule", "source_version": 1, "config": {"start_at": "2026-01-01T00:00:00Z", "every": "1h"}}
@@ -54,31 +61,31 @@ def _create_on_missing_workflow(runtime, clock, **kw):
 
 
 @pytest.mark.parametrize("env", STORES, indirect=True)
-def test_a_missing_workflow_fails_one_run_then_pauses_the_automation(env):
+def test_a_missing_workflow_fails_that_run_and_the_next_time_tries_again(env):
     runtime, clock = env
     aid = _create_on_missing_workflow(runtime, clock, retry=RETRY3)  # retries are not used for it
-    state = drive(runtime, aid)  # occurrence 1 at 00:00 cannot start
-    assert state.status == RunStatus.WAITING and state.waiting.until is None  # parked: paused
-    assert get_automation(runtime.run_store, aid)["status"] == "paused"
+    state = drive(runtime, aid)  # run 1 at 00:00 cannot start
+    assert state.status == RunStatus.WAITING and state.waiting.until == "2026-01-01T01:00:00+00:00"  # armed
+    assert get_automation(runtime.run_store, aid)["status"] == "active"
     [done] = completed(runtime, aid)
     assert (done["index"], done["status"], done["attempts"]) == (1, "failed", 1)
     assert done["error"] == NOT_INSTALLED  # clean: no "Effect failed after N attempts" wrapper
     assert done["attention"]["kind"] == "failure" and done["attention"]["body"] == NOT_INSTALLED
     assert names(runtime, aid, "automation.retry_scheduled") == []
     st = automation_state(runtime, aid)
-    assert st["pending_occurrence"] is None and st["paused"] is True
-    assert {k: st["pause_cause"][k] for k in ("code", "workflow_id", "index")} == {
-        "code": "workflow_not_found", "workflow_id": "gone@1.0.0:gone", "index": 1}
-    # Nothing fails at the next ticks: it stays paused, one failed run in all.
-    at(runtime, clock, aid, "2026-01-01T03:00:00+00:00")
-    assert len(completed(runtime, aid)) == 1 and children(runtime, aid) == []
-    # Edit, then turn it back on: the cause is cleared, the next tick runs the chosen workflow.
-    assert cmd(runtime, aid, "fix", "revise", clock.now, {"changes": {"target": ECHO_TARGET}})["status"] == "applied"
-    assert cmd(runtime, aid, "on", "resume", clock.now)["status"] == "applied"
-    assert automation_state(runtime, aid)["pause_cause"] is None
-    assert drive(runtime, aid).waiting.until == "2026-01-01T04:00:00+00:00"
-    at(runtime, clock, aid, "2026-01-01T04:00:00+00:00")
-    assert [d["status"] for d in completed(runtime, aid)] == ["failed", "completed"]
+    assert st["pending_occurrence"] is None and not st.get("paused") and "pause_cause" not in st
+    # The next scheduled time tries again (and fails again: still not installed).
+    at(runtime, clock, aid, "2026-01-01T01:00:00+00:00")
+    assert [(d["index"], d["status"]) for d in completed(runtime, aid)] == [(1, "failed"), (2, "failed")]
+    # The workflow is installed: the next scheduled run succeeds, with no command from anyone.
+    from automation_harness import TARGETS
+
+    runtime.workflow_registry.register(type(TARGETS["echo"])(workflow_id="gone@1.0.0:gone", entry_node="answer",
+                                                             nodes=TARGETS["echo"].nodes))
+    at(runtime, clock, aid, "2026-01-01T02:00:00+00:00")
+    assert [d["status"] for d in completed(runtime, aid)] == ["failed", "failed", "completed"]
+    assert get_automation(runtime.run_store, aid)["status"] == "active"
+    assert names(runtime, aid, "automation.command_result") == []  # nobody did anything
 
 
 def names(runtime, aid, *only):
@@ -105,21 +112,53 @@ def test_unreadable_inputs_fail_one_run_and_the_automation_stays_active(env, mon
     assert get_automation(runtime.run_store, aid)["status"] == "active"
     [done] = completed(runtime, aid)
     assert (done["status"], done["attempts"]) == ("failed", 1)
-    assert done["error"].startswith("This run could not start: its inputs could not be read (start_subworkflow could not resolve")
+    # A plain sentence for the person; the raw text aside (`error_detail`).
+    assert done["error"] == "This run's inputs could not be read."
+    assert "start_subworkflow could not resolve" in done["error_detail"]
     assert automation_state(runtime, aid).get("pause_cause") is None
 
 
 @pytest.mark.parametrize("env", STORES, indirect=True)
-def test_a_dispatch_failure_that_is_not_a_start_failure_still_stops_the_controller(env):
-    """A host fault (here: no workflow registry at all, an untyped failure) is not this run's:
-    the controller's tick fails loudly, as before (a host marks the run failed: the gateway's
-    runner does), and it can then be turned back on."""
+def test_a_dispatch_fault_fails_that_run_and_the_next_time_tries_again(env):
+    """A dispatch that fails without a start-failure code (here: no workflow registry at all) is
+    THAT run's failure (its retry setting applies); the automation stays active."""
     runtime, clock = env
-    aid = create(runtime, clock, trigger=HOURLY)
+    aid = create(runtime, clock, trigger=HOURLY, retry={"max_attempts": 1, "backoff": {"initial": "30s", "factor": 2, "max": "10m"}})
+    registry = runtime.workflow_registry
     runtime.set_workflow_registry(None)
-    with pytest.raises(controller_mod.ControllerSeamError, match="could not be dispatched: .*requires a workflow_registry"):
-        drive(runtime, aid)
-    assert completed(runtime, aid) == []  # no occurrence was blamed for it
+    state = drive(runtime, aid)
+    assert state.status == RunStatus.WAITING and state.waiting.until == "2026-01-01T01:00:00+00:00"
+    [done] = completed(runtime, aid)
+    assert (done["status"], done["error"]) == ("failed", "This run could not be started.")
+    assert "requires a workflow_registry" in done["error_detail"] and done["attention"]["kind"] == "failure"
+    assert get_automation(runtime.run_store, aid)["status"] == "active"
+    runtime.set_workflow_registry(registry)  # the host is fixed: the next scheduled run succeeds
+    at(runtime, clock, aid, "2026-01-01T01:00:00+00:00")
+    assert [d["status"] for d in completed(runtime, aid)] == ["failed", "completed"]
+
+
+@pytest.mark.parametrize("env", STORES, indirect=True)
+def test_a_run_whose_record_is_missing_after_dispatch_fails_that_run(env, monkeypatch):
+    runtime, clock = env
+    aid = create(runtime, clock, trigger=HOURLY, workflow_id="ask",
+                 retry={"max_attempts": 1, "backoff": {"initial": "30s", "factor": 2, "max": "10m"}})
+    drive(runtime, aid)  # run 1 waits on a person
+    [child] = children(runtime, aid)
+    real_load = runtime.run_store.load
+    monkeypatch.setattr(runtime.run_store, "load", lambda rid: None if rid == child.run_id else real_load(rid))
+    state = runtime.get_state(aid)
+    runtime.resume(workflow=controller_mod_spec(), run_id=aid, wait_key=state.waiting.wait_key,
+                   payload={"sub_run_id": child.run_id, "output": {}}, max_steps=0)
+    state = drive(runtime, aid)
+    [done] = completed(runtime, aid)
+    assert (done["status"], done["error"]) == ("failed", "This run was started, but its record cannot be found.")
+    assert state.status == RunStatus.WAITING and get_automation(runtime.run_store, aid)["status"] == "active"
+
+
+def controller_mod_spec():
+    from abstractruntime.automations.bundle import controller_workflow_spec
+
+    return controller_workflow_spec()
 
 
 # --------------------------------------------------------------------- a dead controller comes back
@@ -207,16 +246,16 @@ def test_a_failed_automation_is_revised_then_resumed_from_now(env, monkeypatch):
 
 
 @pytest.mark.parametrize("env", STORES, indirect=True)
-def test_resume_without_an_edit_fails_one_run_then_pauses(env, monkeypatch):
+def test_resume_without_an_edit_fails_one_run_and_stays_active(env, monkeypatch):
     runtime, clock = env
     aid = _die_like_2026_11_07(runtime, clock, monkeypatch, retry=RETRY3)
     clock.set("2026-01-01T00:30:00+00:00")
     assert cmd(runtime, aid, "on", "resume", clock.now)["status"] == "applied"
     assert drive(runtime, aid).waiting.until == "2026-01-01T01:00:00+00:00"
-    at(runtime, clock, aid, "2026-01-01T01:00:00+00:00")  # still not installed: that run fails, then a pause
+    state = at(runtime, clock, aid, "2026-01-01T01:00:00+00:00")  # still not installed: that run fails
     assert [(d["index"], d["status"], d["attempts"]) for d in completed(runtime, aid)] == [(1, "failed", 1), (2, "failed", 1)]
-    assert get_automation(runtime.run_store, aid)["status"] == "paused"
-    assert automation_state(runtime, aid)["pause_cause"]["code"] == "workflow_not_found"
+    assert get_automation(runtime.run_store, aid)["status"] == "active"  # never paused by a failure
+    assert state.waiting.until == "2026-01-01T02:00:00+00:00"
 
 
 @pytest.mark.parametrize("env", STORES, indirect=True)

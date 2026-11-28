@@ -2543,8 +2543,31 @@ URL", "this webhook endpoint and its secret"), registered once and reused by any
   the occurrence. A failure schedules a retry while attempts remain, and otherwise completes the occurrence as
   <code>failed</code>. A cancelled child completes as <code>cancelled</code>.</li>
 </ul>
-<p>A controller that cannot find a seam it requires (the run and ledger stores on the tick, a child created under the
-deterministic id) fails its step with <code>ControllerSeamError</code> instead of continuing.</p>
+<p>A failure never ends an automation (operator ruling 2026-11-28: only a person pauses, stops or archives one).
+Whatever goes wrong with one occurrence fails THAT occurrence, with a plain <code>error</code> and the technical text as
+<code>error_detail</code>, and the automation tries again at its next scheduled time:</p>
+<ul>
+<li>its workflow is not installed or not allowed, or its inputs cannot be resolved (the typed <code>start_failure</code>
+  codes): failed once, no retry inside it;</li>
+<li>it cannot be prepared at admission (the host's input resolver, a missing artifact store, unreadable growing
+  history) or its frozen inputs cannot be read: failed, nothing is started;</li>
+<li>its dispatch fails for another reason, its child is started under another id, or its child run is missing: failed
+  through its retry setting.</li>
+</ul>
+<p>A broken controller invariant (no run or ledger store on the tick, an event trigger without an event inbox, a
+connection-bound trigger without its connection, an unknown wait kind, a node reached without its pending
+occurrence) still fails the controller's step with <code>ControllerSeamError</code>. The host then brings the automation back
+by itself (<code>commands.revive_dead_controller</code>; <code>recover_stopped_automations</code> when the host starts): what it was doing is settled first (a run it started that already finished is closed from its real
+outcome; a run still going is waited for again; a run admitted but not started is closed quietly as failed,
+<code>not_started</code>; a run that was due but not yet admitted is recorded failed, <code>not_started</code>, once per death, with
+its attention item when seen while the host runs, quietly when found at start-up), the trigger is re-armed from the DEATH (an <code>automation.recovered</code> decision keyed by the death time), as a
+live automation is after downtime: one time missed while it was dead runs once as soon as it is back (missed
+times coalesce, never one run each); an event trigger keeps its place in its events, so what it was reading when it
+died and what arrived since are admitted when it is next woken, none skipped, none twice (it waits for its next
+event: never a loop); then its normal
+times. A death at T re-arms to the first time after T, so a controller that fails at every attempt makes one
+attempt per scheduled time. A cancelled controller (<code>cancel_run</code>, a person's stop) is never brought back, nor is an archived
+one; a paused one comes back paused; a finished schedule ends.</p>
 <h3 id="occurrences">Occurrences<a class="headerlink" href="#occurrences" title="Permanent link">&para;</a></h3>
 <p>Each occurrence run carries <code>vars._meta.occurrence = {automation_id, occurrence_index, attempt, event_id, revision,
 role: "occurrence", session_kind, fired_at, trigger_envelope}</code> and <code>workspace_root</code>. Its children carry the same
@@ -2894,8 +2917,8 @@ The run records the decision as <code>_runtime.automation_context = {mode, use_c
 <code>target_use_context</code> is the value the definition carried. Automations created before this rule, with
 <code>use_context: false</code> in their target, now replay their history without being revised.</p>
 <p>Growing history is read at admission and frozen with the occurrence's inputs, so every retry sees the same history.
-It is read strictly: when it cannot be read (a store without a run index, for example), the admission fails instead
-of running the occurrence without its context. History keeps whole turns, newest first, and says so in the oldest
+It is read strictly: when it cannot be read (a store without a run index, for example), that occurrence fails
+instead of running without its context, and the next scheduled time tries again. History keeps whole turns, newest first, and says so in the oldest
 kept message when older turns were dropped. The occurrence run records what was replayed in
 <code>vars._runtime.session_history</code> (<code>replayed_messages</code>, <code>replayed_tokens</code>, <code>dropped_messages</code>, <code>dropped_tokens</code>,
 <code>max_tokens</code>, ...), and the <code>automation.admitted</code> record carries the same values in its frozen inputs.</p>
@@ -3175,7 +3198,8 @@ fall due are coalesced into one admission after it completes.</p>
 </tbody>
 </table>
 <p>Status is, in order of precedence: <code>archived</code> (the definition has <code>archived_at</code>, whatever state the controller
-ended in), <code>failed</code> (the controller run failed, or was cancelled without being archived: it can never run again),
+ended in), <code>failed</code> (the controller run failed and the host has not brought it back yet, or it was cancelled without being
+archived),
 <code>completed</code> (the controller ended), <code>paused</code>, <code>active</code>. <code>get_automation</code> and <code>list_automations</code> share this one rule
 (<code>automations.models.automation_status</code>).</p>
 <p><code>next_fire_at</code> is when the next occurrence will be admitted, decided exactly as the controller will decide it, so

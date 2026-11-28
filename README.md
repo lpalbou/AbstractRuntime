@@ -1,12 +1,12 @@
 # AbstractRuntime
 
-**Release 0.21.0:** on Windows, commands run inside AbstractCore's sandbox under every workspace setting (AbstractCore 2.39.0 or newer), and hosts can name the drives that sandbox cannot protect (`command_sandbox_host.host_unprotected_volumes`).
+**Release 0.22.0:** a failure never turns an automation off: a run that cannot start or fails is recorded as a failed run and the automation tries again at its next scheduled time, and an automation whose scheduler stopped on an error comes back by itself. Only a person starts, pauses, stops or archives an automation. The workflow bundles folder is a parameter (`WorkflowBundleRegistry(bundles_dir=...)`), no longer read from environment variables.
 
 **AbstractRuntime** is a durable workflow runtime (interrupt → checkpoint → resume) with an append-only execution ledger.
 
 It is designed for long-running workflows that must survive restarts and explicitly model blocking (human input, timers, external events, subworkflows) without keeping Python stacks alive.
 
-**Version:** 0.21.0 • **Python:** 3.10+
+**Version:** 0.22.0 • **Python:** 3.10+
 
 **Status:** pre-1.0 (API may evolve). For production use, pin versions and follow `CHANGELOG.md`.
 

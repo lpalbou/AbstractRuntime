@@ -51,9 +51,11 @@ Unreleased changes live in [`changelog.d/`](changelog.d/README.md), one file per
   `recover_stopped_automations`). When its controller run ends failed (a crash, a fault of the computer), the host
   brings it back. What it was doing is shown: a run that had finished gets its real outcome, a run still going is
   followed to its end, a run that could not start is shown failed (`not_started`), and a run that was due when it
-  died is recorded failed with its attention item. Its schedule is re-armed from the moment it died (an
+  died is recorded failed (once per death), with its attention item when the death is seen while the host runs and
+  quietly when it is found at start-up (it may be weeks old). Its schedule is re-armed from the moment it died (an
   `automation.recovered` record), like after a downtime: a time missed meanwhile runs once when it is back (missed
-  times coalesce; mail that arrived meanwhile is admitted), then its normal times; one that fails at every attempt
+  times coalesce; mail that arrived meanwhile is admitted when it is next woken; one that died reading its mail
+  waits for the next mail, never retries in a loop), then its normal times; one that fails at every attempt
   tries once per scheduled time. One a person stopped (`cancel_run`), paused or archived stays so; a finished schedule
   ends. A run that cannot start because of the computer now reads "This run could not start because of a problem on
   this computer.", the technical text beside it.

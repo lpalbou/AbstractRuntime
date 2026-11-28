@@ -5166,10 +5166,11 @@ connection-bound trigger without its connection, an unknown wait kind, a node re
 occurrence) still fails the controller's step with `ControllerSeamError`. The host then brings the automation back
 by itself (`commands.revive_dead_controller`; `recover_stopped_automations` when the host starts): what it was doing is settled first (a run it started that already finished is closed from its real
 outcome; a run still going is waited for again; a run admitted but not started is closed quietly as failed,
-`not_started`; a run that was due but not yet admitted is recorded failed, `not_started`, with its attention
-item), the trigger is re-armed from the DEATH (an `automation.recovered` decision keyed by the death time), as a
+`not_started`; a run that was due but not yet admitted is recorded failed, `not_started`, once per death, with
+its attention item when seen while the host runs, quietly when found at start-up), the trigger is re-armed from the DEATH (an `automation.recovered` decision keyed by the death time), as a
 live automation is after downtime: one time missed while it was dead runs once as soon as it is back (missed
-times coalesce, never one run each) and event triggers admit what arrived since the death; then its normal
+times coalesce, never one run each) and event triggers admit what arrived since the death when next woken (one that
+died while reading its events waits for its next event: never a loop); then its normal
 times. A death at T re-arms to the first time after T, so a controller that fails at every attempt makes one
 attempt per scheduled time. A cancelled controller (`cancel_run`, a person's stop) is never brought back, nor is an archived
 one; a paused one comes back paused; a finished schedule ends.

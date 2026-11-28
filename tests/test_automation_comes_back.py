@@ -323,3 +323,105 @@ def test_the_revival_reads_the_trigger_like_the_wait_node(env, monkeypatch):
     with pytest.raises(controller_mod.ControllerSeamError, match="'weird' is not supported"):
         revive_dead_controller(runtime, weird, now="2026-01-01T00:20:00+00:00")
     monkeypatch.setattr(adapter_type, "prepare", real_prepare)
+
+
+@pytest.mark.parametrize("env", STORES, indirect=True)
+def test_what_a_person_set_stays(env, monkeypatch):
+    runtime, clock = env
+    # Paused and alive: untouched.
+    paused = create(runtime, clock, trigger=HOURLY)
+    drive(runtime, paused)
+    assert cmd(runtime, paused, "p", "pause", clock.now)["status"] == "applied"
+    drive(runtime, paused)
+    before = runtime.run_store.load(paused)
+    # Cancelled by a person (`cancel_run`): never brought back.
+    stopped = create(runtime, clock, trigger=HOURLY)
+    drive(runtime, stopped)
+    runtime.cancel_run(stopped, reason="stopped by me", cancelled_by="command")
+    # Dead, then archived by a person: stays archived (not revived).
+    archived = _die_like_2026_11_07(runtime, clock, monkeypatch)
+    assert cmd(runtime, archived, "a", "archive", clock.now)["status"] == "applied"
+    # Dead while paused: brought back, still paused (parked without a deadline).
+    dead_paused = create(runtime, clock, workflow_id="gone@1.0.0:gone", trigger=HOURLY)
+    drive(runtime, dead_paused)
+    assert cmd(runtime, dead_paused, "p2", "pause", clock.now)["status"] == "applied"
+    with monkeypatch.context() as m:
+        m.setattr(controller_mod, "dispatch", _dispatch_before_the_fix)
+        assert cmd(runtime, dead_paused, "r", "run_now", clock.now)["status"] == "applied"
+        assert drive(runtime, dead_paused).status == RunStatus.FAILED
+    # Dead on the only time of a one-shot schedule: it ends finished, never re-run.
+    once = _die_like_2026_11_07(runtime, clock, monkeypatch,
+                                trigger={"source_id": "schedule", "source_version": 1, "config": {"start_at": "2026-01-01T00:00:00Z"}})
+
+    clock.set("2026-01-01T00:20:00+00:00")
+    assert sorted(recover_stopped_automations(runtime, now=clock.now)) == sorted([dead_paused, once])
+    after = runtime.run_store.load(paused)
+    assert (after.status, after.waiting.until, after.updated_at) == (before.status, before.waiting.until, before.updated_at)
+    assert runtime.run_store.load(stopped).status == RunStatus.CANCELLED
+    assert revive_dead_controller(runtime, stopped, now=clock.now) is False  # even when asked directly
+    assert runtime.run_store.load(stopped).status == RunStatus.CANCELLED
+    assert runtime.run_store.load(archived).status == RunStatus.FAILED
+    assert revive_dead_controller(runtime, archived, now=clock.now) is False
+    assert get_automation(runtime.run_store, archived)["status"] == "archived"
+    revived = runtime.run_store.load(dead_paused)
+    assert revived.status == RunStatus.WAITING and revived.waiting.until is None
+    assert get_automation(runtime.run_store, dead_paused)["status"] == "paused"
+    assert runtime.run_store.load(once).status == RunStatus.COMPLETED
+    assert [d["status"] for d in completed(runtime, once)] == ["failed"] and children(runtime, once) == []
+    assert automation_state(runtime, once)["exhausted"] is True
+
+
+def _die_at_a_due_time(runtime, clock, monkeypatch, aid):
+    """Its admit raises at the due time (a broken invariant): the runner marks it failed."""
+    def dying_admit(turn):
+        raise controller_mod.ControllerSeamError("trigger wait kind 'weird' is not supported by the v1 controller")
+
+    with monkeypatch.context() as m:
+        m.setattr(controller_mod, "admit", dying_admit)
+        with pytest.raises(controller_mod.ControllerSeamError):
+            drive(runtime, aid)
+    _kill(runtime, aid, clock.now, error="ControllerSeamError: trigger wait kind 'weird' is not supported by the v1 controller")
+
+
+@pytest.mark.parametrize("env", STORES, indirect=True)
+def test_a_death_found_at_start_up_is_recorded_quietly_one_seen_while_running_notifies(env, monkeypatch):
+    runtime, clock = env
+    at_start = create(runtime, clock, trigger=HOURLY)
+    _die_at_a_due_time(runtime, clock, monkeypatch, at_start)
+    running = create(runtime, clock, trigger=HOURLY)
+    _die_at_a_due_time(runtime, clock, monkeypatch, running)
+    # (b) found when the runner starts (maybe weeks old): the failed run raises no attention item.
+    assert sorted(recover_stopped_automations(runtime, now="2026-01-03T00:00:00+00:00")) == sorted([at_start, running])
+    [quiet] = completed(runtime, at_start)
+    assert (quiet["status"], quiet["not_started"], quiet["attention"]) == ("failed", True, None)
+    # (a) seen by the runner right after the tick: it notifies like any failed run.
+    other = create(runtime, clock, trigger=HOURLY)
+    _die_at_a_due_time(runtime, clock, monkeypatch, other)
+    assert revive_dead_controller(runtime, other, now=clock.now) is True
+    [loud] = completed(runtime, other)
+    assert loud["attention"]["kind"] == "failure" and loud["not_started"] is True
+
+
+@pytest.mark.parametrize("env", STORES, indirect=True)
+def test_a_crash_between_the_failed_run_and_the_recovery_records_one_run(env, monkeypatch):
+    from abstractruntime.automations import commands as commands_mod
+
+    runtime, clock = env
+    aid = create(runtime, clock, trigger=HOURLY)
+    _die_at_a_due_time(runtime, clock, monkeypatch, aid)
+    real_commit = commands_mod.commit_decision
+
+    def crash_before_the_recovery(run, **kw):
+        if kw.get("name") == "automation.recovered":
+            raise RuntimeError("crash after the failed run, before the recovery")
+        return real_commit(run, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(commands_mod, "commit_decision", crash_before_the_recovery)
+        with pytest.raises(RuntimeError, match="crash after the failed run"):
+            revive_dead_controller(runtime, aid, now=clock.now)
+    assert [d["status"] for d in completed(runtime, aid)] == ["failed"]
+    # The next start sees the same death again: no second failed run for it.
+    assert revive_dead_controller(runtime, aid, now="2026-01-01T00:05:00+00:00") is True
+    assert [(d["index"], d["status"]) for d in completed(runtime, aid)] == [(1, "failed")]
+    assert len(names(runtime, aid, "automation.recovered")) == 1

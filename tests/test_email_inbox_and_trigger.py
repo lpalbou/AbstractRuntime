@@ -726,3 +726,55 @@ def test_mail_that_arrived_while_the_automation_was_dead_is_admitted_when_it_com
     drive(rt, aid)
     assert len(children(rt, aid)) == 1
     assert [[e["subject"] for e in x["trigger"]["emails"]] for x in SEEN_INPUTS] == [["while dead"]]
+
+
+def test_an_email_automation_that_dies_reading_its_events_never_loops(tmp_path, ca, monkeypatch):
+    """A controller that dies while reading its events (here: its runtime lost the event inbox, a
+    kept raise) waits for its next event: with the runner polling at a frozen clock it dies once per
+    wake, never at every poll."""
+    from automation_harness import wake
+    from abstractruntime.automations.commands import revive_dead_controller
+    from abstractruntime.automations.controller import ControllerSeamError
+    from abstractruntime.core.models import RunStatus
+
+    rt, feeder, ctx = _plane(tmp_path, ca)
+    clock = Clock(monkeypatch)
+    aid = _email_automation(rt, clock, config={"uses_model": False})
+    drive(rt, aid)
+    inbox = rt.event_inbox
+    rt.set_event_inbox(None)
+    deaths = 0
+
+    def runner_pass():
+        nonlocal deaths
+        st = rt.run_store.load(aid)
+        if st.status == RunStatus.WAITING and st.waiting and st.waiting.until and st.waiting.until <= clock.now:
+            wake(rt, aid)  # the runner resumes a due wake
+        try:
+            st = drive(rt, aid)
+        except ControllerSeamError:
+            st = rt.run_store.load(aid)
+            st.status, st.error, st.updated_at = RunStatus.FAILED, "ControllerSeamError: no event inbox", clock.now
+            rt.run_store.save(st)
+        if st.status == RunStatus.FAILED:
+            deaths += 1
+            revive_dead_controller(rt, aid, now=clock.now)
+
+    wake(rt, aid)  # a new event wakes it: it dies reading its events
+    for _ in range(30):
+        runner_pass()
+    assert deaths == 1
+    st = rt.run_store.load(aid)
+    assert st.status == RunStatus.WAITING and st.waiting.until is None  # waits for its next event
+    wake(rt, aid)  # the next event: one more attempt, one more death
+    for _ in range(30):
+        runner_pass()
+    assert deaths == 2
+    rt.set_event_inbox(inbox)  # the host is fixed: the next event is handled
+    payload = {"kind": "email", "account_ref": REF, "folder": "INBOX", "uidvalidity": 7, "uid": 1,
+               "from_address": "a@example.test", "subject": "after", "body_text": "x", "attachments": []}
+    rt.event_inbox.append(stream=f"email:{REF}:INBOX", event_id=email_event_id(REF, "INBOX", 7, 1), payload=payload,
+                          appended_at="2026-01-01T00:00:05+00:00")
+    wake(rt, aid)
+    drive(rt, aid)
+    assert len(children(rt, aid)) == 1 and deaths == 2

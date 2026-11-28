@@ -428,7 +428,7 @@ def _close_stranded_occurrence(runtime: Any, run: Any, state: Dict[str, Any], *,
 # --- the host brings a dead controller back (R3) -------------------------------------------------
 
 
-def revive_dead_controller(runtime: Any, run: Any, *, now: Optional[str] = None) -> bool:
+def revive_dead_controller(runtime: Any, run: Any, *, now: Optional[str] = None, quiet: bool = False) -> bool:
     """Bring back an automation whose controller run ENDED `failed` (a crash, a host fault, an
     effect that was not absorbed); True when it was brought back. A failure never ends an
     automation: only a person's command does (pause, archive; a `cancel_run` ends it CANCELLED,
@@ -449,8 +449,13 @@ def revive_dead_controller(runtime: Any, run: Any, *, now: Optional[str] = None)
     one; a death at T re-arms to the first time after T, so a controller that dies at every attempt
     makes one attempt per scheduled time. Event triggers admit what arrived since the death. Paused
     stays paused (no deadline); a finished schedule ends (completed). An unknown wait kind raises.
-    One function for both host moments: the runner's start (`recover_stopped_automations`) and the
-    runner's after-tick check. A person's Restart keeps `_revive`.
+    One function for both host moments: the runner's start (`recover_stopped_automations`, with
+    `quiet=True`: a death found at start-up may be weeks old, so the failed run it records raises no
+    attention item, as a stranded run's close never does) and the runner's after-tick check (a death
+    seconds ago: its failed run notifies like any failed run). A person's Restart keeps `_revive`.
+    An event-triggered controller that died while reading its events (no run pending) waits for its
+    next event (no deadline: one death per event or wake, never a loop); what arrived since the death
+    is admitted when it is next woken.
     """
     from ..core.models import WaitState
     from ..core.runtime import run_mutation_lock
@@ -492,7 +497,7 @@ def revive_dead_controller(runtime: Any, run: Any, *, now: Optional[str] = None)
             _close_stranded_occurrence(runtime, current, state_of(current), now=at)
         elif _attempt_was_due(definition_of(current), state_of(current), died_at):
             # It died while attempting a run it had not admitted yet: that attempt is a failed run.
-            _record_unstarted_run(turn, died_at=died_at, error=error)
+            _record_unstarted_run(turn, died_at=died_at, error=error, quiet=quiet)
         definition = definition_of(current)
         rearmed = _rearmed(definition, state_of(current), now=died_at)
         commit_decision(
@@ -521,7 +526,9 @@ def revive_dead_controller(runtime: Any, run: Any, *, now: Optional[str] = None)
         elif state.get("paused") or ended:
             pass
         elif adapter_kind(adapter) == "event":
-            until = at  # look at what arrived since the death now
+            # A run was on when it died: look at what arrived since then now. It died while reading its
+            # events (none pending): wait for the next event (now would make a death at every poll).
+            until = at if pending is not None else None
         else:
             wait = adapter.prepare(binding, state=trigger_state_of(state), now=at)
             if wait.get("kind") == "until":
@@ -571,10 +578,13 @@ def _attempt_was_due(definition: Dict[str, Any], state: Dict[str, Any], died_at:
     return wait.get("kind") == "until" and parse_timestamp(wait["until"], field="until") <= parse_timestamp(died_at, field="died_at")
 
 
-def _record_unstarted_run(turn: Any, *, died_at: str, error: Optional[str]) -> None:
+def _record_unstarted_run(turn: Any, *, died_at: str, error: Optional[str], quiet: bool = False) -> None:
     """The controller died before admitting a run: record run `next_index` as failed and
-    `not_started` (admitted then completed, one decision each, replay-safe by their keys), with a
-    plain reason, the raw error as `error_detail`, and its attention item like any failed run."""
+    `not_started`, with a plain reason, the raw error as `error_detail`, and its attention item like
+    any failed run (`quiet`: none). Keyed by the death: its admission is recorded under
+    `automation.admitted` keyed `recovered:<died_at>`, so a replay of the same death (a crash after the
+    completion, before `automation.recovered`) records no second run; a crash between the admission
+    and the completion leaves it pending, closed by the next recovery as a stranded run."""
     from .controller import PREPARE_ERROR_KEY, complete_occurrence, occurrence_session_kind
     from .models import occurrence_run_id
 
@@ -588,19 +598,27 @@ def _record_unstarted_run(turn: Any, *, died_at: str, error: Optional[str]) -> N
     prepared = {"workflow_id": definition["target"]["workflow_id"], "session_id": run_id,
                 "workspace_root": definition["workspace_root"], "input_data": {}}
     fault = {"error": FAULT_NOT_STARTED_REASON, "error_detail": str(error or "")}
-    turn.decide(
-        "automation.admitted",
-        index,
+    key = record_key("automation.admitted", turn.automation_id, f"recovered:{died_at}")
+    if find_by_idempotency_key(turn.ledger_store, turn.automation_id, key) is not None:
+        return  # this death's run is already recorded
+    commit_decision(
+        turn.run,
+        run_store=turn.run_store,
+        ledger_store=turn.ledger_store,
+        name="automation.admitted",
+        key=key,
+        at=turn.now,
+        node_id="recovery",
         fields={"run_id": run_id, "index": index, "attempt": 1, "event_id": envelope["event_id"],
                 "trigger_envelope": envelope, "prepared": prepared},
-        state={"pending_occurrence": {
+        delta={"state": {"pending_occurrence": {
             "run_id": run_id, "index": index, "attempt": 1, "event_id": envelope["event_id"], "revision": revision,
             "envelope": envelope, "phase": "admitted", "command_id": None, "prepared": prepared,
             "retry": copy.deepcopy(definition["policy"]["retry"]), "session_kind": occurrence_session_kind(definition, turn.automation_id),
-            "stop_requested": False, PREPARE_ERROR_KEY: fault}, "next_index": index + 1, "manual_pending": None},
-        node_id="recovery",
+            "stop_requested": False, PREPARE_ERROR_KEY: fault}, "next_index": index + 1, "manual_pending": None}},
     )
-    complete_occurrence(turn, status="failed", outcome={"success": False, **fault, "not_started": True}, node_id="recovery")
+    complete_occurrence(turn, status="failed", outcome={"success": False, **fault, "not_started": True}, node_id="recovery",
+                        quiet=quiet)
 
 
 def recover_stopped_automations(runtime: Any, *, now: Optional[str] = None) -> list:
@@ -616,7 +634,7 @@ def recover_stopped_automations(runtime: Any, *, now: Optional[str] = None) -> l
     for row in rows:
         automation_id = str(row["run_id"])
         try:
-            if revive_dead_controller(runtime, automation_id, now=now):
+            if revive_dead_controller(runtime, automation_id, now=now, quiet=True):  # found at start-up: maybe weeks old
                 revived.append(automation_id)
         except Exception as exc:  # noqa: BLE001 - one automation must not keep the others down
             logging.getLogger(__name__).error("automation %s could not be brought back: %s: %s",

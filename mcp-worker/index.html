@@ -722,6 +722,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#tool-results" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tool results
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#security-notes" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1221,6 +1232,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#tool-results" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tool results
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#security-notes" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1287,6 +1309,23 @@ abstractruntime-mcp-worker<span class="w"> </span>--transport<span class="w"> </
 <p>Optional origin allowlist (when clients send an <code>Origin</code> header):</p>
 <div class="highlight"><pre><span></span><code>abstractruntime-mcp-worker<span class="w"> </span>--transport<span class="w"> </span>http<span class="w"> </span>--toolsets<span class="w"> </span>files<span class="w"> </span>--http-allow-origin<span class="w"> </span>http://localhost:3000
 </code></pre></div>
+<h2 id="tool-results">Tool results<a class="headerlink" href="#tool-results" title="Permanent link">&para;</a></h2>
+<p><code>tools/call</code> answers with one text item and <code>isError</code> (<code>true</code> when the call failed). The text is what the tool
+result reads as, by the rule every Runtime presenter uses (<code>abstractruntime.rendering.tool_results.tool_result_text</code>):</p>
+<ul>
+<li>The tool's output has a <code>rendered</code> text (<code>execute_command</code>, <code>shell_exec</code>, <code>fetch_url</code>, ...): the text is
+  <code>rendered</code>, for a success and for a failure. For a command that is the exit code, what it printed, and for a
+  failure its failure line (<code>❌ Command failed (exit code 1)</code>) or its timed-out notice: the text an agent reads
+  when the tool runs in its own process.</li>
+<li>Otherwise, a call that succeeds sends its output: as it is when the tool returns text, as JSON when it returns
+  an object or a list. A call that fails sends its error sentence, then its output on the next line (JSON for an
+  object or a list). A failure with nothing else is its error sentence.</li>
+</ul>
+<p>When the output is an object, the result also carries it whole as <code>structuredContent</code> (the exit code, the
+<code>sandbox</code> record and the other fields of a command result are there).</p>
+<p><code>McpToolExecutor</code> (the Runtime's client of such a worker) reads the text: a successful call's <code>output</code> is that
+text (parsed when it is JSON), and a failed call is a failed tool result with no <code>output</code> whose <code>error</code> is that
+text.</p>
 <h2 id="security-notes">Security notes<a class="headerlink" href="#security-notes" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Exposing <code>system</code> tools can execute commands; treat the worker as privileged.</li>

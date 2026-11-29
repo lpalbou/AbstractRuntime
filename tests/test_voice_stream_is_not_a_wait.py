@@ -214,6 +214,9 @@ _EVENT_WAIT_SITES = {
     "integrations/abstractcore/effect_handlers.py": "approval",
     # an automation controller parks on automation:<id>:wake (its own root run; clients show the automation, not the wait)
     "automations/controller.py": "automation_controller",
+    # bringing a dead automation back (`revive_dead_controller`, 0.22.0) parks that same controller run
+    # on that same automation:<id>:wake key
+    "automations/commands.py": "automation_controller",
     # an entity visit parks on visitor_input (the visit run; answered by the visitor's next message)
     "identity/visit_workflow.py": "entity_visit",
 }

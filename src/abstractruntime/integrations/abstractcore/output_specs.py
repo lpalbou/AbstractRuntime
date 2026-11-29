@@ -21,7 +21,7 @@ def _version_tuple(value: str) -> tuple[int, int, int]:
 # ONE floor, and it is the one `pyproject.toml` declares. The comparison tuple
 # is DERIVED from the text rather than written beside it: the two had drifted a
 # patch apart, so the guard admitted a version its own message called too old.
-_MIN_ABSTRACTCORE_VERSION_TEXT = "2.35.2"
+_MIN_ABSTRACTCORE_VERSION_TEXT = "2.41.0"
 _MIN_ABSTRACTCORE_VERSION = _version_tuple(_MIN_ABSTRACTCORE_VERSION_TEXT)
 
 
@@ -47,9 +47,9 @@ except ImportError as exc:  # pragma: no cover - import-time dependency guard
 
 if _version_tuple(_abstractcore_version) < _MIN_ABSTRACTCORE_VERSION:  # pragma: no cover - environment guard
     raise ImportError(
-        f"abstractruntime.integrations.abstractcore requires abstractcore>={_MIN_ABSTRACTCORE_VERSION_TEXT} "
-        f"for the current server-auth, provider-key, generated-media, and capability-catalog contracts; "
-        f"found abstractcore {_abstractcore_version}."
+        f"abstractruntime.integrations.abstractcore requires abstractcore>={_MIN_ABSTRACTCORE_VERSION_TEXT}: "
+        f"this AbstractRuntime declares and is tested with that version (structured shell results: a failed "
+        f"command is a failed tool result); found abstractcore {_abstractcore_version}."
     )
 
 

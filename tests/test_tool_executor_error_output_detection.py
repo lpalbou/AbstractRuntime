@@ -127,3 +127,30 @@ def test_the_agent_node_still_shows_only_the_error_for_a_plain_text_failure() ->
     row = MappingToolExecutor.from_tools([tool_returns_error]).execute(
         tool_calls=[{"name": "tool_returns_error", "arguments": {}, "call_id": "c1"}])["results"][0]
     assert _agent_observation_for(row) == "[tool_returns_error]: Error: Something went wrong"
+
+
+def test_mapping_tool_executor_fails_a_tool_whose_error_is_an_object_or_a_list() -> None:
+    """`{"error": <object or list>}` is a failed result, never an exception (it raised
+    `TypeError: unhashable type`), and its error text is JSON, never a Python repr."""
+
+    def error_object() -> dict:
+        return {"error": {"code": 429, "reasons": ["quota"]}}
+
+    def error_list() -> dict:
+        return {"success": False, "error": ["first", "second"]}
+
+    def message_object() -> dict:
+        return {"ok": False, "message": {"detail": "nope"}}
+
+    executor = MappingToolExecutor.from_tools([error_object, error_list, message_object])
+    out = executor.execute(tool_calls=[
+        {"name": "error_object", "arguments": {}, "call_id": "c1"},
+        {"name": "error_list", "arguments": {}, "call_id": "c2"},
+        {"name": "message_object", "arguments": {}, "call_id": "c3"},
+    ])
+
+    r1, r2, r3 = out["results"]
+    assert r1["success"] is False and r1["error"] == '{"code": 429, "reasons": ["quota"]}'
+    assert r1["output"] == {"error": {"code": 429, "reasons": ["quota"]}}
+    assert r2["success"] is False and r2["error"] == '["first", "second"]'
+    assert r3["success"] is False and r3["error"] == '{"detail": "nope"}'

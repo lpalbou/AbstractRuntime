@@ -396,11 +396,11 @@ class MappingToolExecutor:
                 ok = mapping.get("ok")
                 status_hint = str(mapping.get("status_hint") or "").strip().lower()
                 err = mapping.get("error") or mapping.get("message")
+                # `error` may be an object or a list (a provider's error body): JSON, never a repr.
+                text = err.strip() if isinstance(err, str) else ("" if err is None else json.dumps(_jsonable(err), ensure_ascii=False))
                 if success is False or ok is False or status_hint == "error":
-                    text = str(err or "Tool reported failure").strip()
                     return text or "Tool reported failure"
-                if err not in {None, ""}:
-                    text = str(err).strip()
+                if err not in (None, ""):
                     return text or "Tool reported failure"
                 return None
 

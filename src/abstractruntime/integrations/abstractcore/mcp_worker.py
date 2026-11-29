@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from importlib import metadata
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+from ...rendering.tool_results import tool_result_text
 from .default_tools import get_default_toolsets
 from .tool_executor import MappingToolExecutor
 
@@ -229,15 +230,23 @@ def _tool_def_to_mcp_entry(tool_def: Any) -> Dict[str, Any]:
     return {"name": name, "description": description, "inputSchema": input_schema}
 
 
-def _format_tool_result_text(value: Any) -> str:
-    if value is None:
-        return "null"
-    if isinstance(value, str):
-        return value
-    try:
-        return json.dumps(value, ensure_ascii=False)
-    except Exception:
-        return str(value)
+def _tool_call_result(first: Dict[str, Any]) -> Dict[str, Any]:
+    """The MCP `tools/call` result of one executed tool call.
+
+    The text is what the tool result reads as (`rendering.tool_results`: the tool's `rendered` text
+    when it has one, else its output, after the error sentence for a failure). An output that is an
+    object is also sent as `structuredContent`, the protocol's place for it.
+    """
+    output = first.get("output")
+    if first.get("success") is True:
+        text = "null" if output is None else tool_result_text(output=output, failed=False)
+        result: Dict[str, Any] = {"content": [{"type": "text", "text": text}], "isError": False}
+    else:
+        text = tool_result_text(output=output, error=first.get("error"), failed=True)
+        result = {"content": [{"type": "text", "text": text}], "isError": True}
+    if isinstance(output, dict):
+        result["structuredContent"] = output
+    return result
 
 
 @dataclass(frozen=True)
@@ -337,18 +346,7 @@ def handle_mcp_request(*, req: Dict[str, Any], state: McpWorkerState) -> Optiona
         if not isinstance(first, dict):
             return _jsonrpc_error(req_id, code=-32000, message="Tool execution failed (malformed result)")
 
-        if first.get("success") is True:
-            text = _format_tool_result_text(first.get("output"))
-            return _jsonrpc_result(
-                req_id,
-                result={"content": [{"type": "text", "text": text}], "isError": False},
-            )
-
-        err = str(first.get("error") or "Tool execution failed").strip()
-        return _jsonrpc_result(
-            req_id,
-            result={"content": [{"type": "text", "text": err}], "isError": True},
-        )
+        return _jsonrpc_result(req_id, result=_tool_call_result(first))
 
     return _jsonrpc_error(req_id, code=-32601, message=f"Method not found: {method}")
 

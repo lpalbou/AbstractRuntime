@@ -10,6 +10,93 @@ Unreleased changes live in [`changelog.d/`](changelog.d/README.md), one file per
 
 ## [Unreleased]
 
+## [0.22.1] - 2026-11-29
+
+### Changed
+
+- **A compiled workflow holds nothing of a run** (`visualflow_compiler/`). After it is compiled, a run
+  changes nothing in it, with one exception that does not depend on the run: a Code node's source is compiled
+  for a permission mode the first time a run asks for that mode. For code that reaches into the compiler:
+  `flow._node_outputs`, `flow._run_vars` and `flow._active_run_id` are gone; a run's node outputs are
+  `flow.run_data(run).node_outputs` (`_sync_effect_results_to_node_outputs(run, flow)` returns that `RunData`);
+  the node functions of a visual flow (`flow.nodes[id].handler`) are called `(input_data, run_data)`; and
+  `flow.resolves_data_edges` says whether a flow is a visual one. No AbstractFramework host used the removed
+  attributes. A pin default or a configured value that cannot be copied now raises where it is read; before,
+  the one object was handed to every run without a word.
+- **AbstractCore 2.41.0 or newer is required** (`pyproject.toml`: the base install, `[apple]` and `[gpu]`). In
+  that AbstractCore, `shell_exec` and `shell_write_stdin` return a dict instead of text. `shell_exec`: `success`,
+  `error`, `command`, `session_id`, `exit_code` / `return_code`, `pipefail`, `timed_out`, `session_ended`,
+  `not_run`, `output_truncated`, `rendered`, and `sandbox` under a sandbox. `shell_write_stdin`: `success`,
+  `error`, `session_id`, `exit_code` / `return_code`, `session_ended`, `output_truncated`, `rendered`. A
+  `shell_exec` command that exits with a non-zero code, fails in one stage of a pipeline (where the shell has
+  pipefail; the result's `pipefail` says so), times out or ends the session's shell is `success: false`; so is a
+  `shell_write_stdin` whose input ends the shell or that finds no session. In a run, such a call is now a failed
+  tool result (`success: false`, `error` is AbstractCore's sentence, for example `Command failed (exit code 1)`);
+  it used to be a successful one whose text had to be read to see the failure. Its `output` is the tool's dict,
+  stored as an object in the run's vars and in the ledger. `output.rendered` is the text a model reads: the exit
+  code, what the command printed and the failure line; after a timeout, a timed-out notice and what was printed so
+  far. AbstractCore keeps the start and the end of a long failing output, so that text stays inline in the
+  ledger. Code that read the result of `shell_exec` or `shell_write_stdin` as text reads `output["rendered"]`. A
+  VisualFlow Call Tool node on a failing `shell_exec` now gives `success: false`, and its `result` is the text
+  the command printed with its failure line; the whole outcome is on `raw`. `execute_command` already returned a dict; with this AbstractCore a
+  failing stage of a pipeline fails it too. `abstractruntime.integrations.abstractcore` refuses an older
+  AbstractCore when it is imported, with a sentence naming the version it found.
+
+### Fixed
+
+- **Two runs of the same workflow no longer read each other's data** (`visualflow_compiler/flow.py`,
+  `compiler.py`, `visual/executor.py`, `adapters/`). A compiled workflow is one object for all of its runs,
+  and it kept on itself what the run in progress had worked out: each node's output, the run's variables as
+  Get Variable, String Template and pin expressions read them, and the list of pure nodes being resolved. A
+  host that ticks several runs of one workflow at the same moment on different threads (the gateway does, on
+  four) could therefore finish a run with another run's node outputs or variables, or end it with a false
+  `Data edge cycle detected at '<node>'`. With enough work in pure nodes, almost every run was affected. An
+  Agent node coming back with its answer could also write it into the node outputs of another run.
+  Now each run has its own data (`RunData`), held by the run in memory and handed to every node function as
+  an argument; it is rebuilt from the run's saved state whenever the run is loaded again, which is what
+  already happened after a restart. There is no "run in progress" on the compiled workflow any more.
+- **A workflow's fixed values are not shared between runs** (`visual/executor.py`). The value of a Literal
+  JSON or Literal Array node, a schema configured on an Edit JSON Schema node, the default of a variable
+  declaration, an Ask User node's question policy, and an LLM Call node's configured output request and tool
+  specs belong to the compiled workflow, and a run (or the effect it asked for) was handed that very object.
+  A run that changed it in place (Set Variable on a path inside it such as `state.who`, a Code node appending
+  to it, a host stamping the effect payload it received) changed it for every later run of the workflow, in
+  every runtime sharing the compiled workflow; with the in-memory store it even changed the output of a run
+  that had already completed, and a changed question policy made the next run's Ask User fail. A run now
+  gets its own copy of such a value when it is a list or an object, copied all the way down. Text, numbers
+  and booleans are handed as before.
+- **A node that fails reports its own failure** (`visual/executor.py`, `compiler.py`). When a node raised
+  before it executed (one of its inputs could not be resolved), the run's output and the node's saved record
+  were built from the record that node had produced the last time it executed, in this run or in any earlier
+  run of the workflow in the same process: a run that failed could end with `success: true` and another run's
+  values next to its `error`. Now the record is that failure's own: a Code node that raises saves its record
+  of the failure (no result, the error, how it executed), any other failure saves
+  `{error, success: false, node}`.
+- **A Code node's execution record names the permission mode of its own run** (`visual/executor.py`). When the
+  mode comes from a pin and two runs executed the same Code node at the same moment, the record of one could
+  show the mode of the other.
+- **A failed command is shown with what it printed, everywhere** (`rendering/tool_results.py`, used by
+  `integrations/abstractcore/mcp_worker.py`, `visualflow_compiler/compiler.py`,
+  `visualflow_compiler/visual/builtins.py`, `rendering/agent_trace_report.py`). Several places turn a tool result
+  into text, and each had its own way. A failed call was its error sentence alone (`Command failed (exit code 1)`)
+  for an MCP client of `abstractruntime-mcp-worker`, on the Call Tool node's `result` and in the Format Tool
+  Results line: what the command had printed, which is where the reason is, was dropped. The Agent node's
+  transcript, which the model reads on its next turn, showed a command's result as a JSON dump of its fields with
+  the output escaped inside. That was already so for `execute_command`, and AbstractCore 2.41.0 would have made
+  it so for `shell_exec`. There is now one rule, in one function (`tool_result_text`): when the tool's output
+  has a `rendered` text, the result reads as that text (for a command: the exit code, what it printed, and its
+  failure line or its timed-out notice; the text AbstractAgent's loops show); otherwise a failure reads as its
+  error sentence followed by its output (JSON for an object or a list), and a success as its output. The MCP
+  worker, the Agent node's transcript, the Call Tool node's `result` for a failed call, Format Tool Results and
+  the agent trace report all use it. For the MCP worker this also means a successful command reaches the client
+  as its text again, and an output that is an object is sent whole as `structuredContent` next to the text;
+  `isError` is unchanged. A successful Call Tool `result` is the tool's output, as before. Through
+  `McpToolExecutor`, a failed call has no `output`: its `error` is that text.
+- **A tool whose `error` is an object or a list gives a failed result** (`integrations/abstractcore/tool_executor.py`).
+  A tool that returned `{"error": {...}}` (a provider's error body, for example) made the tool executor raise
+  `TypeError: unhashable type` instead of returning a result. It is now a failed tool result whose `error` is
+  that value as JSON.
+
 ## [0.22.0] - 2026-11-28
 
 ### Added

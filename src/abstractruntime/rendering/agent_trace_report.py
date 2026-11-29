@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 from .json_stringify import JsonStringifyMode, stringify_json
+from .tool_results import rendered_text
 
 
 @dataclass(frozen=True)
@@ -91,8 +92,11 @@ def _render_tool_call(call: Dict[str, Any], result: Optional[Dict[str, Any]], *,
     if error is not None:
         lines.append(f"- **error**: {error}")
 
-    # Output can be string or JSON.
-    if isinstance(output, (dict, list, bool, int, float)) or output is None:
+    # Output can be string or JSON; a tool's own text (`output.rendered`) is shown as that text.
+    own_text = rendered_text(output)
+    if own_text is not None:
+        lines.append(_code_block(own_text, language="text"))
+    elif isinstance(output, (dict, list, bool, int, float)) or output is None:
         lines.append(_code_block(output, language="json"))
     else:
         lines.append(_code_block(output, language="text"))

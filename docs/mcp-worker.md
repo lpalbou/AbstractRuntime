@@ -43,6 +43,26 @@ Optional origin allowlist (when clients send an `Origin` header):
 abstractruntime-mcp-worker --transport http --toolsets files --http-allow-origin http://localhost:3000
 ```
 
+## Tool results
+
+`tools/call` answers with one text item and `isError` (`true` when the call failed). The text is what the tool
+result reads as, by the rule every Runtime presenter uses (`abstractruntime.rendering.tool_results.tool_result_text`):
+
+- The tool's output has a `rendered` text (`execute_command`, `shell_exec`, `fetch_url`, ...): the text is
+  `rendered`, for a success and for a failure. For a command that is the exit code, what it printed, and for a
+  failure its failure line (`❌ Command failed (exit code 1)`) or its timed-out notice: the text an agent reads
+  when the tool runs in its own process.
+- Otherwise, a call that succeeds sends its output: as it is when the tool returns text, as JSON when it returns
+  an object or a list. A call that fails sends its error sentence, then its output on the next line (JSON for an
+  object or a list). A failure with nothing else is its error sentence.
+
+When the output is an object, the result also carries it whole as `structuredContent` (the exit code, the
+`sandbox` record and the other fields of a command result are there).
+
+`McpToolExecutor` (the Runtime's client of such a worker) reads the text: a successful call's `output` is that
+text (parsed when it is JSON), and a failed call is a failed tool result with no `output` whose `error` is that
+text.
+
 ## Security notes
 
 - Exposing `system` tools can execute commands; treat the worker as privileged.

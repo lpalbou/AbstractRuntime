@@ -17,6 +17,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from abstractruntime.rendering import render_agent_trace_markdown as runtime_render_agent_trace_markdown
 from abstractruntime.rendering import stringify_json as runtime_stringify_json
+from abstractruntime.rendering.tool_results import rendered_text, tool_result_text
 
 
 def get_builtin_handler(node_type: str) -> Optional[Callable[[Any], Any]]:
@@ -1388,15 +1389,15 @@ def data_format_tool_results(inputs: Dict[str, Any]) -> str:
         sig = _signature(name, args_obj, out_obj)
         status = "SUCCESS" if success is True else "FAILURE" if success is False else "DONE"
 
-        if success is False and error:
-            obs = error
+        own_text = rendered_text(output)
+        if own_text is not None or success is False:
+            # The one rule (`rendering.tool_results`): the tool's own text when it has one (a
+            # command: what it printed and its failure line); else, for a failure, the error
+            # sentence followed by the output.
+            obs = tool_result_text(output=output, error=error, failed=success is False)
         else:
             if isinstance(output, dict):
-                rendered = output.get("rendered")
-                if isinstance(rendered, str) and rendered.strip():
-                    obs = rendered.strip()
-                else:
-                    obs = _format_value(output, max_len=420)
+                obs = _format_value(output, max_len=420)
             elif isinstance(output, str):
                 obs = _clamp(_one_line(output), max_len=420)
             elif output is None:

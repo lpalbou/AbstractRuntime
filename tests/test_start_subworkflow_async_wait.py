@@ -78,7 +78,6 @@ def test_sync_effect_results_resolve_artifact_backed_subworkflow_output() -> Non
         effect_config={"output_pins": ["answer", "status"]},
     )
     flow.set_entry("sub")
-    flow._node_outputs = {}  # type: ignore[attr-defined]
 
     run = RunState.new(
         workflow_id=flow.flow_id,
@@ -98,7 +97,7 @@ def test_sync_effect_results_resolve_artifact_backed_subworkflow_output() -> Non
 
     _sync_effect_results_to_node_outputs(run, flow)
 
-    out = flow._node_outputs["sub"]  # type: ignore[attr-defined]
+    out = flow.run_data(run).node_outputs["sub"]
     assert out["sub_run_id"] == "child-run"
     assert out["output"] == {"answer": "artifact answer", "status": "ok"}
     assert out["answer"] == "artifact answer"

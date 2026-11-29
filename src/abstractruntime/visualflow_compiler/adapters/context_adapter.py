@@ -40,15 +40,14 @@ def create_add_message_node_handler(
       - does NOT clobber `_last_output` (pass-through)
     """
     from abstractruntime.core.models import StepPlan
-    from ..compiler import _sync_effect_results_to_node_outputs
+    from ..compiler import _call_node_function, _synced_run_data
 
     def handler(run: Any, ctx: Any) -> "StepPlan":
         del ctx
-        if flow is not None and hasattr(flow, "_node_outputs") and hasattr(flow, "_data_edge_map"):
-            _sync_effect_results_to_node_outputs(run, flow)
+        run_data = _synced_run_data(run, flow)
 
         last_output = run.vars.get("_last_output", {})
-        resolved = data_aware_handler(last_output) if callable(data_aware_handler) else {}
+        resolved = _call_node_function(data_aware_handler, last_output, run_data) if callable(data_aware_handler) else {}
         payload = resolved if isinstance(resolved, dict) else {}
 
         message = payload.get("message")

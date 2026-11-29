@@ -80,15 +80,14 @@ def create_set_var_node_handler(
 ) -> Callable:
     """Create a handler for `set_var` visual nodes."""
     from abstractruntime.core.models import StepPlan
-    from ..compiler import _sync_effect_results_to_node_outputs
+    from ..compiler import _call_node_function, _synced_run_data
 
     def handler(run: Any, ctx: Any) -> "StepPlan":
         del ctx
-        if flow is not None and hasattr(flow, "_node_outputs") and hasattr(flow, "_data_edge_map"):
-            _sync_effect_results_to_node_outputs(run, flow)
+        run_data = _synced_run_data(run, flow)
 
         last_output = run.vars.get("_last_output", {})
-        resolved = data_aware_handler(last_output) if callable(data_aware_handler) else {}
+        resolved = _call_node_function(data_aware_handler, last_output, run_data) if callable(data_aware_handler) else {}
         payload = resolved if isinstance(resolved, dict) else {}
 
         raw_name = payload.get("name")
@@ -157,15 +156,14 @@ def create_set_var_property_node_handler(
       - does NOT clobber `_last_output` (pass-through)
     """
     from abstractruntime.core.models import StepPlan
-    from ..compiler import _sync_effect_results_to_node_outputs
+    from ..compiler import _call_node_function, _synced_run_data
 
     def handler(run: Any, ctx: Any) -> "StepPlan":
         del ctx
-        if flow is not None and hasattr(flow, "_node_outputs") and hasattr(flow, "_data_edge_map"):
-            _sync_effect_results_to_node_outputs(run, flow)
+        run_data = _synced_run_data(run, flow)
 
         last_output = run.vars.get("_last_output", {})
-        resolved = data_aware_handler(last_output) if callable(data_aware_handler) else {}
+        resolved = _call_node_function(data_aware_handler, last_output, run_data) if callable(data_aware_handler) else {}
         payload = resolved if isinstance(resolved, dict) else {}
 
         raw_name = payload.get("name")
@@ -242,7 +240,7 @@ def create_set_vars_node_handler(
     - Pass-through: must NOT clobber `_last_output` (same as `set_var`).
     """
     from abstractruntime.core.models import StepPlan
-    from ..compiler import _sync_effect_results_to_node_outputs
+    from ..compiler import _call_node_function, _synced_run_data
 
     def _coerce_updates(raw: Any) -> Dict[str, Any]:
         if isinstance(raw, dict):
@@ -257,11 +255,10 @@ def create_set_vars_node_handler(
 
     def handler(run: Any, ctx: Any) -> "StepPlan":
         del ctx
-        if flow is not None and hasattr(flow, "_node_outputs") and hasattr(flow, "_data_edge_map"):
-            _sync_effect_results_to_node_outputs(run, flow)
+        run_data = _synced_run_data(run, flow)
 
         last_output = run.vars.get("_last_output", {})
-        resolved = data_aware_handler(last_output) if callable(data_aware_handler) else {}
+        resolved = _call_node_function(data_aware_handler, last_output, run_data) if callable(data_aware_handler) else {}
         payload = resolved if isinstance(resolved, dict) else {}
 
         updates = _coerce_updates(payload.get("updates"))
@@ -340,7 +337,7 @@ def create_add_to_list_node_handler(
     - Pass-through: must NOT clobber `_last_output` (same as `set_var`).
     """
     from abstractruntime.core.models import StepPlan
-    from ..compiler import _sync_effect_results_to_node_outputs
+    from ..compiler import _call_node_function, _synced_run_data
 
     def _fail(run: Any, message: str) -> "StepPlan":
         run.vars["_flow_error"] = message
@@ -349,11 +346,10 @@ def create_add_to_list_node_handler(
 
     def handler(run: Any, ctx: Any) -> "StepPlan":
         del ctx
-        if flow is not None and hasattr(flow, "_node_outputs") and hasattr(flow, "_data_edge_map"):
-            _sync_effect_results_to_node_outputs(run, flow)
+        run_data = _synced_run_data(run, flow)
 
         last_output = run.vars.get("_last_output", {})
-        resolved = data_aware_handler(last_output) if callable(data_aware_handler) else {}
+        resolved = _call_node_function(data_aware_handler, last_output, run_data) if callable(data_aware_handler) else {}
         payload = resolved if isinstance(resolved, dict) else {}
 
         raw_name = payload.get("name")
@@ -385,8 +381,8 @@ def create_add_to_list_node_handler(
             return _fail(run, f"Failed to set variable '{name}': {e}")
 
         _persist_node_output(run.vars, node_id, {"list": new_list})
-        if flow is not None and hasattr(flow, "_node_outputs"):
-            flow._node_outputs[node_id] = {"list": new_list}
+        if run_data is not None:
+            run_data.node_outputs[node_id] = {"list": new_list}
 
         if next_node:
             return StepPlan(node_id=node_id, next_node=next_node)

@@ -17,7 +17,7 @@ from copy import deepcopy
 from typing import Any, Dict, List, Optional, Tuple
 
 from ...core.vars import declared_max_iterations
-from ..flow import Flow
+from ..flow import Flow, RunData
 from ...utils.workspace_paths import (
     BUILTIN_ALLOW_KEY,
     BUILTIN_DENY_KEY,
@@ -351,6 +351,17 @@ def _build_data_edge_map(edges: List[VisualEdge]) -> DataEdgeMap:
     return data_edges
 
 
+def _reads_run_vars(handler):
+    """Mark a node function that reads the run's variables: it is called `(input_data, run_vars)`.
+
+    Every other node function is called `(input_data)`. The run's variables are handed over by
+    whoever calls the function (the two call sites: `_ensure_node_output` for a pure node,
+    `_create_data_aware_handler` for an executed one), from the `RunData` of the run.
+    """
+    setattr(handler, "_reads_run_vars", True)
+    return handler
+
+
 def visual_to_flow(visual: VisualFlow) -> Flow:
     """Convert a visual flow definition to an AbstractFlow `Flow`."""
     import datetime
@@ -379,16 +390,16 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
 
     data_edge_map = _build_data_edge_map(visual.edges)
 
-    # Store node outputs during execution (visual data-edge evaluation cache)
-    flow._node_outputs = {}  # type: ignore[attr-defined]
+    # Node outputs computed during execution (the visual data-edge evaluation cache) belong to
+    # ONE run and live with it (`RunData`, made by `flow.run_data(run)` and handed to every node
+    # function below as an argument): this flow is one object for every run of the workflow.
+    # What the flow itself keeps is fixed at compile time.
+    flow.resolves_data_edges = True
     flow._data_edge_map = data_edge_map  # type: ignore[attr-defined]
     flow._pure_node_ids = set()  # type: ignore[attr-defined]
     flow._volatile_pure_node_ids = set()  # type: ignore[attr-defined]
-    # Snapshot of "static" node outputs (literals, schemas, etc.). This is used to
-    # reset the in-memory cache when the same compiled VisualFlow is executed by
-    # multiple runs (e.g. recursive/mutual subflows). See compiler._sync_effect_results_to_node_outputs.
-    flow._static_node_outputs = {}  # type: ignore[attr-defined]
-    flow._active_run_id = None  # type: ignore[attr-defined]
+    # The "static" node outputs (literals, schemas, etc.): what every run starts with.
+    static_node_outputs = flow._static_node_outputs
 
     def _normalize_pin_defaults(raw: Any) -> Dict[str, Any]:
         if not isinstance(raw, dict):
@@ -404,14 +415,11 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
         return out
 
     def _clone_default(value: Any) -> Any:
-        # Prevent accidental shared-mutation of dict/list defaults across runs.
+        # A run's own copy of a list or object that belongs to the compiled workflow (a pin
+        # default, a value configured on a node): nothing a run does to it reaches another run.
+        # A value that cannot be copied raises here: it is never handed out shared instead.
         if isinstance(value, (dict, list)):
-            try:
-                import copy
-
-                return copy.deepcopy(value)
-            except Exception:
-                return value
+            return deepcopy(value)
         return value
 
     pin_defaults_by_node_id: Dict[str, Dict[str, Any]] = {}
@@ -505,17 +513,23 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
                 out.add(pin_id)
         return out
 
-    evaluating: set[str] = set()
     volatile_pure_node_ids: set[str] = getattr(flow, "_volatile_pure_node_ids", set())  # type: ignore[attr-defined]
 
-    def _ensure_node_output(node_id: str) -> None:
-        if node_id in flow._node_outputs and node_id not in volatile_pure_node_ids:  # type: ignore[attr-defined]
+    # Pure nodes whose function takes the run's variables (see `_reads_run_vars`).
+    run_vars_reader_ids: set[str] = set()
+
+    def _ensure_node_output(run_data: RunData, node_id: str) -> None:
+        # `run_data` is the calling run's own (its node outputs, its vars, the pure nodes it is
+        # resolving): another run of this workflow may be resolving the same node right now.
+        node_outputs = run_data.node_outputs
+        if node_id in node_outputs and node_id not in volatile_pure_node_ids:
             return
 
         handler = pure_base_handlers.get(node_id)
         if handler is None:
             return
 
+        evaluating = run_data.evaluating
         if node_id in evaluating:
             raise ValueError(f"Data edge cycle detected at '{node_id}'")
 
@@ -524,14 +538,21 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
             resolved_input: Dict[str, Any] = {}
 
             for target_pin, (source_node, source_pin) in data_edge_map.get(node_id, {}).items():
-                _ensure_node_output(source_node)
-                if source_node not in flow._node_outputs:  # type: ignore[attr-defined]
+                _ensure_node_output(run_data, source_node)
+                if source_node not in node_outputs:
                     continue
-                source_output = flow._node_outputs[source_node]  # type: ignore[attr-defined]
+                source_output = node_outputs[source_node]
                 if isinstance(source_output, dict) and source_pin in source_output:
-                    resolved_input[target_pin] = source_output[source_pin]
+                    value = source_output[source_pin]
                 elif source_pin in ("result", "output"):
-                    resolved_input[target_pin] = source_output
+                    value = source_output
+                else:
+                    continue
+                # A literal node's value belongs to the compiled workflow (one object for every
+                # run): a run gets its own copy, so nothing it does to it reaches another run.
+                if source_node in literal_node_ids and isinstance(value, (dict, list)):
+                    value = deepcopy(value)
+                resolved_input[target_pin] = value
 
             defaults = pin_defaults_by_node_id.get(node_id)
             if defaults:
@@ -548,11 +569,14 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
             apply_pin_expressions(
                 resolved_input,
                 pin_expressions_by_node_id.get(node_id),
-                getattr(flow, "_run_vars", None),
+                run_data.run_vars,
             )
 
-            result = handler(resolved_input if resolved_input else {})
-            flow._node_outputs[node_id] = result  # type: ignore[attr-defined]
+            if node_id in run_vars_reader_ids:
+                result = handler(resolved_input if resolved_input else {}, run_data.run_vars)
+            else:
+                result = handler(resolved_input if resolved_input else {})
+            node_outputs[node_id] = result
         finally:
             # IMPORTANT: even if an upstream pure node raises (bad input / parse_json failure),
             # we must not leave `node_id` in `evaluating`, otherwise later evaluations can
@@ -608,15 +632,10 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
         type_str = node.type.value if hasattr(node.type, "value") else str(node.type)
         if type_str in LITERAL_NODE_TYPES:
             literal_value = node.data.get("literalValue")
-            flow._node_outputs[node.id] = {"value": literal_value}  # type: ignore[attr-defined]
+            static_node_outputs[node.id] = {"value": literal_value}
             literal_node_ids.add(node.id)
-    # Capture baseline outputs (typically only literal nodes). This baseline must
-    # remain stable across runs so we can safely reset `_node_outputs` when switching
-    # between different `RunState.run_id` contexts (self-recursive subflows).
-    try:
-        flow._static_node_outputs = dict(flow._node_outputs)  # type: ignore[attr-defined]
-    except Exception:
-        flow._static_node_outputs = {}  # type: ignore[attr-defined]
+    # `static_node_outputs` (typically only literal nodes) is now complete and stays as it is:
+    # every run's node outputs start as a copy of it (`Flow.run_data`).
 
     # Compute execution reachability and ignore disconnected execution nodes.
     #
@@ -1615,14 +1634,14 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
         return True, current
 
     def _create_get_var_handler(_data: Dict[str, Any]):
-        # Pure node: reads from the current run vars (attached onto the Flow by the compiler).
+        # Pure node: reads from the run vars, which it is handed (`_reads_run_vars`).
         # Mark as volatile so it is recomputed whenever requested (avoids stale cached reads).
-        def handler(input_data: Any) -> Dict[str, Any]:
+        @_reads_run_vars
+        def handler(input_data: Any, run_vars: Any) -> Dict[str, Any]:
             payload = input_data if isinstance(input_data, dict) else {}
             raw_name = payload.get("name")
             name = (raw_name if isinstance(raw_name, str) else str(raw_name or "")).strip()
             default = _clone_default(payload.get("default")) if "default" in payload else None
-            run_vars = getattr(flow, "_run_vars", None)  # type: ignore[attr-defined]
             if not isinstance(run_vars, dict) or not name:
                 return {"value": default}
             found, value = _get_by_path_with_found(run_vars, name)
@@ -1640,8 +1659,8 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
             if isinstance(p, dict) and p.get("type") != "execution" and isinstance(p.get("id"), str) and p.get("id")
         ]
 
-        def handler(_input_data: Any) -> Dict[str, Any]:
-            run_vars = getattr(flow, "_run_vars", None)  # type: ignore[attr-defined]
+        @_reads_run_vars
+        def handler(_input_data: Any, run_vars: Any) -> Dict[str, Any]:
             out: Dict[str, Any] = {}
             for name in names:
                 found, value = _get_by_path_with_found(run_vars, name) if isinstance(run_vars, dict) else (False, None)
@@ -1651,11 +1670,11 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
         return handler
 
     def _create_get_context_handler(_data: Dict[str, Any]):
-        # Pure node: reads from the current run vars (attached onto the Flow by the compiler).
+        # Pure node: reads from the run vars, which it is handed (`_reads_run_vars`).
         # Mark as volatile so it is recomputed whenever requested (avoids stale cached reads).
-        def handler(_input_data: Any) -> Dict[str, Any]:
+        @_reads_run_vars
+        def handler(_input_data: Any, run_vars: Any) -> Dict[str, Any]:
             del _input_data
-            run_vars = getattr(flow, "_run_vars", None)  # type: ignore[attr-defined]
             if not isinstance(run_vars, dict):
                 return {"context": {}, "task": "", "messages": []}
 
@@ -1699,9 +1718,9 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
             if isinstance(d, bool):
                 default_cfg = d
 
-        def handler(input_data: Any) -> Dict[str, Any]:
+        @_reads_run_vars
+        def handler(input_data: Any, run_vars: Any) -> Dict[str, Any]:
             del input_data
-            run_vars = getattr(flow, "_run_vars", None)  # type: ignore[attr-defined]
             if not isinstance(run_vars, dict) or not name_cfg:
                 return {"name": name_cfg, "value": bool(default_cfg)}
 
@@ -1719,7 +1738,7 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
           { "name": "...", "type": "boolean|number|string|object|array|any", "default": ... }
 
         Runtime semantics:
-        - Read `run.vars[name]` (via `flow._run_vars`), and return it if it matches the declared type.
+        - Read `run.vars[name]` (handed to the node function), and return it if it matches the declared type.
         - Otherwise fall back to the declared default.
         """
         raw_cfg = data.get("literalValue")
@@ -1767,18 +1786,18 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
                 return {}
             return None
 
-        def handler(input_data: Any) -> Dict[str, Any]:
+        @_reads_run_vars
+        def handler(input_data: Any, run_vars: Any) -> Dict[str, Any]:
             del input_data
-            run_vars = getattr(flow, "_run_vars", None)  # type: ignore[attr-defined]
             if not isinstance(run_vars, dict) or not name_cfg:
-                v = default_cfg if _matches(default_cfg) else _default_for_type()
+                v = _clone_default(default_cfg) if _matches(default_cfg) else _default_for_type()
                 return {"name": name_cfg, "value": v}
 
             raw = _get_by_path(run_vars, name_cfg)
             if _matches(raw):
                 return {"name": name_cfg, "value": raw}
 
-            v = default_cfg if _matches(default_cfg) else _default_for_type()
+            v = _clone_default(default_cfg) if _matches(default_cfg) else _default_for_type()
             return {"name": name_cfg, "value": v}
 
         return handler
@@ -1845,7 +1864,8 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
                 inputs = {"value": input_data, "a": input_data, "text": input_data}
 
             if literal_value is not None:
-                inputs["_literalValue"] = literal_value
+                # The node's configured value belongs to the compiled workflow: a run gets a copy.
+                inputs["_literalValue"] = _clone_default(literal_value)
             if pin_order:
                 inputs["_pin_order"] = list(pin_order)
 
@@ -2317,9 +2337,9 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
         # with no input pin of its name reads the run variable (the editor's variable chips).
         render = _wrap_builtin(get_builtin_handler("string_template"), data)
 
-        def handler(input_data: Any) -> Any:
+        @_reads_run_vars
+        def handler(input_data: Any, run_vars: Any) -> Any:
             payload = dict(input_data) if isinstance(input_data, dict) else {}
-            run_vars = getattr(flow, "_run_vars", None)  # type: ignore[attr-defined]
             if isinstance(run_vars, dict):
                 payload["_run_vars"] = run_vars
             return render(payload)
@@ -2355,14 +2375,13 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
                 parts.append(f"{loop_id}:{entry}:{frame.get(progress_key[frame['kind']])}")
             return "/".join(parts)
 
-        def handler(input_data: Any) -> Dict[str, Any]:
+        def handler(input_data: Any, run_vars: Any) -> Dict[str, Any]:
             payload = input_data if isinstance(input_data, dict) else {}
             raw_max = payload.get("max", 3)
             try:
                 limit = max(0, int(raw_max))
             except (TypeError, ValueError):
                 raise ValueError(f"Loop Limit: max must be a whole number, got {raw_max!r}")
-            run_vars = getattr(flow, "_run_vars", None)  # type: ignore[attr-defined]
             if not isinstance(run_vars, dict):
                 raise ValueError("Loop Limit needs the run variables to keep its count")
             scope = _scope(run_vars)
@@ -3642,7 +3661,8 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
 
             question = input_data.get("question") if isinstance(input_data, dict) else None
             if question is None:
-                question = config.get("question")
+                # The node's configured question policy: the effect gets its own copy.
+                question = _clone_default(config.get("question"))
             pending = {
                 "type": "ask_user", "prompt": prompt, "choices": choices, "allow_free_text": allow_free_text,
             }
@@ -3778,7 +3798,8 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
                 for x in raw:
                     stripped = _strip_tool_spec(x)
                     if stripped is not None:
-                        out.append(stripped)
+                        # `parameters` may still hold objects of the node's configured specs.
+                        out.append(deepcopy(stripped))
                 return out
 
             # Tool names (portable representation): resolve against known tool specs.
@@ -3787,7 +3808,8 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
             for name in names:
                 spec = tool_specs_by_name.get(name)
                 if spec is not None:
-                    out.append(spec)
+                    # The known specs belong to the compiled workflow: the call gets its own copy.
+                    out.append(deepcopy(spec))
             return out
 
         def _normalize_response_schema(raw: Any) -> Optional[Dict[str, Any]]:
@@ -3977,7 +3999,8 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
                     output_request = input_data.get("outputs")
                     output_specified = True
             if not output_specified and output_default is not output_default_marker:
-                output_request = output_default
+                # The node's configured output request: the call gets its own copy.
+                output_request = _clone_default(output_default)
                 output_specified = True
 
             # Memory-source access pins (467): pass through for compiler/runtime pre-call scheduling.
@@ -4811,6 +4834,10 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
         return handler
 
     def _create_handler(node_type: NodeType, data: Dict[str, Any], node_id: str = "") -> Any:
+        # A node function is `handler(input_data)`: it gets its resolved input pins, nothing else.
+        # One that reads the run's variables is `handler(input_data, run_vars)` and says so with
+        # `@_reads_run_vars`; it never looks the run up. A list or object taken from `data` (the
+        # node's configuration) is handed out as a copy (`_clone_default`), never as it is.
         type_str = node_type.value if isinstance(node_type, NodeType) else str(node_type)
 
         if type_str == "string_template":
@@ -4955,7 +4982,9 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
             if type_str == "loop_limit":
                 own_limit_pins = _own_input_pin_ids(node_id, data)
                 count = _create_loop_limit_handler(node_id)
-                return lambda x: count({k: v for k, v in x.items() if k in own_limit_pins} if isinstance(x, dict) else {})
+                return _reads_run_vars(
+                    lambda x, run_vars: count({k: v for k, v in x.items() if k in own_limit_pins} if isinstance(x, dict) else {}, run_vars)
+                )
             own = _own_input_pin_ids(node_id, data)
             return lambda x: {k: v for k, v in x.items() if k in own} if isinstance(x, dict) else {}
 
@@ -5008,6 +5037,8 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
         if not _has_execution_pins(type_str, node.data):
             pure_base_handlers[node.id] = base_handler
             pure_node_ids.add(node.id)
+            if getattr(base_handler, "_reads_run_vars", False):
+                run_vars_reader_ids.add(node.id)
             # Pure nodes are deterministic, but their upstream inputs can change on
             # recursive / multi-entry workflow iterations. Treat all pure nodes as
             # volatile so data-edge resolution recomputes from the latest upstream
@@ -5026,11 +5057,10 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
             data_edges=data_edge_map.get(node.id, {}),
             pin_defaults=pin_defaults_by_node_id.get(node.id),
             input_pin_ids=_input_pin_ids(node.data),
-            node_outputs=flow._node_outputs,  # type: ignore[attr-defined]
+            literal_node_ids=literal_node_ids,
             ensure_node_output=_ensure_node_output,
             volatile_node_ids=volatile_pure_node_ids,
             pin_expressions=pin_expressions_by_node_id.get(node.id),
-            get_run_vars=lambda: getattr(flow, "_run_vars", None),
         )
 
         input_key = node.data.get("inputKey")
@@ -5160,7 +5190,7 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
         if not flow.entry_node and flow.nodes:
             flow.set_entry(next(iter(flow.nodes)))
 
-    # Pure (no-exec) nodes are cached in `flow._node_outputs` for data-edge resolution.
+    # Pure (no-exec) nodes are cached in the run's node outputs for data-edge resolution.
     # Some schedulers (While, On Event, On Schedule) must invalidate these caches between iterations.
     flow._pure_node_ids = pure_node_ids  # type: ignore[attr-defined]
 
@@ -5218,25 +5248,43 @@ def _create_code_runtime_handler(data: Dict[str, Any]):
         code = data.get("code", "def transform(_input):\n    return _input")
     pin_defaults = data.get("pinDefaults") if isinstance(data.get("pinDefaults"), dict) else {}
     configured_permissions = pin_defaults.get("permissions") if isinstance(pin_defaults, dict) else None
-    handlers: Dict[str, Any] = {}
+    # The node's source compiled for a permission mode, the first time a run asks for that mode.
+    # It depends on the source and the mode only: the same for every run, never a run's own data.
+    # (The one thing a compiled workflow fills in after it is compiled.)
+    compiled_by_mode: Dict[str, Any] = {}
 
-    def handler(input_data: Any) -> Any:
-        setattr(handler, "_last_permissions", None)
+    def requested_permissions(input_data: Any) -> Any:
         permissions = configured_permissions or "sandbox"
-        payload = input_data
         if isinstance(input_data, dict):
             raw_permissions = input_data.get("permissions")
             if raw_permissions is not None:
                 permissions = raw_permissions
+        return permissions
+
+    def handler(input_data: Any) -> Any:
+        permissions = requested_permissions(input_data)
+        payload = input_data
+        if isinstance(input_data, dict):
             payload = {k: v for k, v in input_data.items() if k != "permissions"}
 
         key = normalize_code_permissions(permissions)
-        setattr(handler, "_last_permissions", key)
         ensure_code_permissions_allowed(key)
-        if key not in handlers:
-            handlers[key] = create_code_handler(code, function_name, permissions=permissions)
-        return handlers[key](payload)
+        if key not in compiled_by_mode:
+            compiled_by_mode[key] = create_code_handler(code, function_name, permissions=permissions)
+        return compiled_by_mode[key](payload)
 
+    def permissions_mode(input_data: Any) -> Optional[str]:
+        """The permission mode an execution on `input_data` runs with (None: not a known mode).
+
+        The execution record asks for it with the input it executed: this handler is one
+        object for every run of the workflow, so it remembers nothing about its last call.
+        """
+        try:
+            return normalize_code_permissions(requested_permissions(input_data))
+        except Exception:
+            return None
+
+    setattr(handler, "_permissions_mode", permissions_mode)
     return handler
 
 
@@ -5247,16 +5295,22 @@ def _create_data_aware_handler(
     data_edges: Dict[str, tuple[str, str]],
     pin_defaults: Optional[Dict[str, Any]],
     input_pin_ids: Optional[set[str]],
-    node_outputs: Dict[str, Dict[str, Any]],
+    literal_node_ids: set[str],
     *,
     ensure_node_output=None,
     volatile_node_ids: Optional[set[str]] = None,
     pin_expressions: Optional[Dict[str, PinExpressionEvaluator]] = None,
-    get_run_vars=None,
 ):
-    """Wrap a handler to resolve data edge inputs before execution."""
+    """Wrap a handler to resolve data edge inputs before execution.
+
+    The wrapped node function is called `(input_data, run_data)`: `run_data` is the `RunData`
+    of the run it executes for (`Flow.run_data(run)`), handed over by the node handler that
+    calls it. The node outputs it reads and writes are that run's own.
+    """
 
     volatile: set[str] = volatile_node_ids if isinstance(volatile_node_ids, set) else set()
+    permissions_mode = getattr(base_handler, "_permissions_mode", None)
+    reads_run_vars = bool(getattr(base_handler, "_reads_run_vars", False))
     declared_input_pin_ids: set[str] = input_pin_ids if isinstance(input_pin_ids, set) else set()
 
     def output_record_for_pins(
@@ -5280,7 +5334,8 @@ def _create_data_aware_handler(
             record["execution"] = execution
         return record
 
-    def wrapped_handler(input_data):
+    def wrapped_handler(input_data, run_data: RunData):
+        node_outputs = run_data.node_outputs
         resolved_input: Dict[str, Any] = {}
 
         if isinstance(input_data, dict):
@@ -5288,13 +5343,20 @@ def _create_data_aware_handler(
 
         for target_pin, (source_node, source_pin) in data_edges.items():
             if ensure_node_output is not None and (source_node not in node_outputs or source_node in volatile):
-                ensure_node_output(source_node)
+                ensure_node_output(run_data, source_node)
             if source_node in node_outputs:
                 source_output = node_outputs[source_node]
                 if isinstance(source_output, dict) and source_pin in source_output:
-                    resolved_input[target_pin] = source_output[source_pin]
+                    value = source_output[source_pin]
                 elif source_pin in ("result", "output"):
-                    resolved_input[target_pin] = source_output
+                    value = source_output
+                else:
+                    continue
+                # A literal node's value belongs to the compiled workflow (one object for every
+                # run): a run gets its own copy, so nothing it does to it reaches another run.
+                if source_node in literal_node_ids and isinstance(value, (dict, list)):
+                    value = deepcopy(value)
+                resolved_input[target_pin] = value
 
         if pin_defaults:
             for pin_id, value in pin_defaults.items():
@@ -5316,12 +5378,7 @@ def _create_data_aware_handler(
                     continue
                 # Clone object/array defaults so handlers can't mutate the shared default.
                 if isinstance(value, (dict, list)):
-                    try:
-                        import copy
-
-                        resolved_input[pin_id] = copy.deepcopy(value)
-                    except Exception:
-                        resolved_input[pin_id] = value
+                    resolved_input[pin_id] = deepcopy(value)
                 else:
                     resolved_input[pin_id] = value
 
@@ -5332,7 +5389,7 @@ def _create_data_aware_handler(
             apply_pin_expressions(
                 resolved_input,
                 pin_expressions,
-                get_run_vars() if callable(get_run_vars) else None,
+                run_data.run_vars,
             )
 
         # The host's built-in workspace protection is authoritative: whatever a
@@ -5340,33 +5397,37 @@ def _create_data_aware_handler(
         # prefixes stay, its allow list cannot be widened, and a read-only
         # run's workspace stays read-only (`workspace_read_only`).
         if any(k in resolved_input for k in (BUILTIN_DENY_KEY, BUILTIN_ALLOW_KEY, READ_ONLY_KEY, READ_ONLY_PATHS_KEY)):
-            run_vars = get_run_vars() if callable(get_run_vars) else None
+            run_vars = run_data.run_vars
             if isinstance(run_vars, dict):
                 resolved_input.update(merge_builtin_workspace_protection(run_vars, resolved_input))
 
         execution: Optional[Dict[str, Any]] = None
         if node_type == "code":
+            code_input = resolved_input if resolved_input else input_data
+            permissions = permissions_mode(code_input) if callable(permissions_mode) else None
             execution_start = capture_execution_start()
             try:
-                result = base_handler(resolved_input if resolved_input else input_data)
+                result = base_handler(code_input)
                 execution = finish_execution_metrics(execution_start)
-                permissions = getattr(base_handler, "_last_permissions", None)
                 if isinstance(permissions, str) and permissions:
                     execution["permissions"] = permissions
             except Exception as exc:
                 execution = finish_execution_metrics(execution_start)
-                permissions = getattr(base_handler, "_last_permissions", None)
                 if isinstance(permissions, str) and permissions:
                     execution["permissions"] = permissions
                 failure_record = output_record_for_pins(None, execution, success=False, error=str(exc))
                 node_outputs[node_id] = failure_record
-                setattr(wrapped_handler, "_last_node_output", failure_record)
+                # The record of THIS failure travels with the exception to whoever reports it
+                # (the compiler's function-node handler): this wrapper is one object for every
+                # run of the workflow, so it remembers nothing about its last call.
+                setattr(exc, "_visual_node_output", failure_record)
                 raise
+        elif reads_run_vars:
+            result = base_handler(resolved_input if resolved_input else input_data, run_data.run_vars)
         else:
             result = base_handler(resolved_input if resolved_input else input_data)
         node_output = output_record_for_pins(result, execution)
         node_outputs[node_id] = node_output
-        setattr(wrapped_handler, "_last_node_output", node_output)
         return result
 
     setattr(wrapped_handler, "_visual_node_type", node_type)

@@ -52,6 +52,32 @@ class FlowEdge:
     source_handle: Optional[str] = None
 
 
+class RunData:
+    """What ONE run has worked out so far on the data edges of a flow.
+
+    A compiled flow is one object for every run of its workflow, and several runs of one
+    workflow tick at the same moment on different threads. So nothing a run computes is kept
+    on the flow. It is kept here: one `RunData` per run, held by that run's in-memory
+    `RunState` (`Flow.run_data`) and handed to every node function that needs it, as an
+    argument. It is never saved: it is rebuilt from the run's durable vars whenever the run is
+    loaded again (`compiler._sync_effect_results_to_node_outputs`).
+
+    Attributes:
+        node_outputs: Node id -> the output of that node in this run (data edges read it)
+        run_vars: This run's `RunState.vars` (pure nodes such as Get Variable read it)
+        evaluating: Pure nodes this run is resolving right now (data-edge cycle detection)
+        flow_identity: `Flow.identity` of the flow this was computed on
+    """
+
+    __slots__ = ("node_outputs", "run_vars", "evaluating", "flow_identity")
+
+    def __init__(self, node_outputs: Dict[str, Any], flow_identity: object):
+        self.node_outputs = node_outputs
+        self.run_vars: Optional[Dict[str, Any]] = None
+        self.evaluating: set = set()
+        self.flow_identity = flow_identity
+
+
 class Flow:
     """Declarative flow definition that compiles to WorkflowSpec.
 
@@ -78,6 +104,31 @@ class Flow:
         self.edges: List[FlowEdge] = []
         self.entry_node: Optional[str] = None
         self.exit_node: Optional[str] = None
+        # True for a flow whose nodes are wired by data edges (a visual flow, see
+        # `visual.executor.visual_to_flow`): its node functions take the run's `RunData`
+        # as a second argument. False for a flow of plain callables.
+        self.resolves_data_edges: bool = False
+        # Node id -> output that every run starts with (literal nodes). Fixed at compile time.
+        self._static_node_outputs: Dict[str, Any] = {}
+        # Says "this flow object" without holding it: a run kept in memory by a store must not
+        # keep a compiled workflow alive after the host compiled it again.
+        self.identity = object()
+
+    def run_data(self, run: Any) -> RunData:
+        """`run`'s own data on this flow, made the first time one of its nodes executes.
+
+        The run holds it (`run._visualflow_run_data`, next to the runtime's own in-memory
+        attachments); the flow keeps no trace of the run.
+        """
+        data = getattr(run, "_visualflow_run_data", None)
+        if data is None or data.flow_identity is not self.identity:
+            data = RunData(dict(self._static_node_outputs), self.identity)
+            setattr(run, "_visualflow_run_data", data)
+        # A live reference to the run vars, so pure nodes (e.g. Get Variable) read the
+        # up-to-date workflow state during data-edge resolution.
+        if isinstance(run.vars, dict):
+            data.run_vars = run.vars
+        return data
 
     def add_node(
         self,

@@ -347,7 +347,7 @@ def test_visual_agent_structured_result_sync_exposes_data_pin():
 
     _sync_effect_results_to_node_outputs(run, flow)
 
-    out = flow._node_outputs["node-agent"]  # type: ignore[attr-defined]
+    out = flow.run_data(run).node_outputs["node-agent"]
     assert out["response"] == '{"choice":"summarize","confidence":0.95}'
     assert out["data"] == structured_data
     assert out["meta"]["output_mode"] == "structured"

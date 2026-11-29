@@ -30,15 +30,14 @@ def create_memact_compose_node_handler(
 ) -> Callable:
     """Create a handler for `memact_compose` visual nodes."""
     from abstractruntime.core.models import StepPlan
-    from ..compiler import _sync_effect_results_to_node_outputs
+    from ..compiler import _call_node_function, _synced_run_data
 
     def handler(run: Any, ctx: Any) -> "StepPlan":
         del ctx
-        if flow is not None and hasattr(flow, "_node_outputs") and hasattr(flow, "_data_edge_map"):
-            _sync_effect_results_to_node_outputs(run, flow)
+        run_data = _synced_run_data(run, flow)
 
         last_output = run.vars.get("_last_output", {})
-        resolved = data_aware_handler(last_output) if callable(data_aware_handler) else {}
+        resolved = _call_node_function(data_aware_handler, last_output, run_data) if callable(data_aware_handler) else {}
         payload = resolved if isinstance(resolved, dict) else {}
 
         kg_result = payload.get("kg_result")
@@ -100,11 +99,8 @@ def create_memact_compose_node_handler(
 
         # Standard pipeline semantics: this node becomes the `_last_output`.
         run.vars["_last_output"] = dict(out)
-        try:
-            if flow is not None and hasattr(flow, "_node_outputs") and isinstance(flow._node_outputs, dict):  # type: ignore[attr-defined]
-                flow._node_outputs[node_id] = out  # type: ignore[attr-defined]
-        except Exception:
-            pass
+        if run_data is not None:
+            run_data.node_outputs[node_id] = out
 
         if next_node:
             return StepPlan(node_id=node_id, next_node=next_node)

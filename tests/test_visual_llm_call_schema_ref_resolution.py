@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from abstractruntime.core.models import RunState
 from abstractruntime.visualflow_compiler.visual.executor import visual_to_flow
 from abstractruntime.visualflow_compiler.visual.models import load_visualflow_json
 
@@ -68,6 +69,7 @@ def test_visual_llm_call_resolves_abstractsemantics_schema_ref() -> None:
 
     flow = visual_to_flow(vf)
     handler = flow.nodes["node-2"].handler
+    run = RunState.new(workflow_id=flow.flow_id, entry_node="node-1")
 
     out = handler(
         {
@@ -75,7 +77,8 @@ def test_visual_llm_call_resolves_abstractsemantics_schema_ref() -> None:
             "model": "qwen/qwen3-next-80b",
             "prompt": "hi",
             "response_schema": {"$ref": KG_ASSERTION_SCHEMA_REF_V0},
-        }
+        },
+        flow.run_data(run),
     )
     pending = out["_pending_effect"]
     schema = pending["response_schema"]

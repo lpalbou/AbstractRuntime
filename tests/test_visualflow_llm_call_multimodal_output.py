@@ -136,7 +136,7 @@ def test_visualflow_llm_call_media_result_sync_exposes_generated_output_fields()
 
     _sync_effect_results_to_node_outputs(run, flow)
 
-    out = flow._node_outputs["call"]  # type: ignore[attr-defined]
+    out = flow.run_data(run).node_outputs["call"]
     assert out["response"] == ""
     assert out["outputs"] == generated["outputs"]
     assert out["resources"] == generated["resources"]
@@ -200,7 +200,7 @@ def test_visualflow_llm_call_structured_result_sync_exposes_data_pin() -> None:
 
     _sync_effect_results_to_node_outputs(run, flow)
 
-    out = flow._node_outputs["call"]  # type: ignore[attr-defined]
+    out = flow.run_data(run).node_outputs["call"]
     assert out["response"] == '{"choice":"summarize","confidence":0.95}'
     assert out["data"] == structured_data
     assert out["meta"]["output_mode"] == "structured"
@@ -250,7 +250,7 @@ def test_visualflow_generate_music_result_sync_exposes_music_artifact_aliases() 
 
     _sync_effect_results_to_node_outputs(run, flow)
 
-    out = flow._node_outputs["music"]  # type: ignore[attr-defined]
+    out = flow.run_data(run).node_outputs["music"]
     assert out["music_artifact"] == artifact_ref
     assert out["audio_artifact"] == artifact_ref
     assert out["artifact_ref"] == artifact_ref

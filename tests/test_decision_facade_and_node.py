@@ -460,7 +460,7 @@ def test_decide_result_sync_fills_the_declared_output_pins() -> None:
 
     _sync_effect_results_to_node_outputs(run, flow)
 
-    out = flow._node_outputs["decide"]  # type: ignore[attr-defined]
+    out = flow.run_data(run).node_outputs["decide"]
     assert out["answers"] == ANSWERS
     assert out["decision"] == generated["decision"]
     assert out["model"] == "jev"
@@ -499,7 +499,7 @@ def test_decide_result_sync_without_answers_is_not_a_success() -> None:
 
     _sync_effect_results_to_node_outputs(run, flow)
 
-    out = flow._node_outputs["decide"]  # type: ignore[attr-defined]
+    out = flow.run_data(run).node_outputs["decide"]
     assert out["answers"] == {}
     assert out["decision"] is None
     assert out["model"] is None
@@ -784,7 +784,7 @@ def _sync_single(answers: Dict[str, Any] | None) -> Dict[str, Any]:
         generated["decision"]["answers"] = copy.deepcopy(answers)
     run.vars["_temp"] = {"effects": {"decide": generated}}
     _sync_effect_results_to_node_outputs(run, flow)
-    return flow._node_outputs["decide"]  # type: ignore[attr-defined]
+    return flow.run_data(run).node_outputs["decide"]
 
 
 @pytest.mark.parametrize(

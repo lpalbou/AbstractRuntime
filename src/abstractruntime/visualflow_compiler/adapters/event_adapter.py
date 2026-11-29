@@ -36,18 +36,12 @@ def create_on_event_node_handler(
 
     from .control_adapter import _ensure_control
 
-    def _invalidate_pure_cache() -> None:
-        if flow is None:
+    def _invalidate_pure_cache(run: Any) -> None:
+        if flow is None or not flow.resolves_data_edges:
             return
-        node_outputs = getattr(flow, "_node_outputs", None)
-        pure_ids = getattr(flow, "_pure_node_ids", None)
-        if not isinstance(node_outputs, dict):
-            return
-        if not isinstance(pure_ids, (set, list, tuple)):
-            return
-        for nid in list(pure_ids):
-            if isinstance(nid, str) and nid:
-                node_outputs.pop(nid, None)
+        node_outputs = flow.run_data(run).node_outputs
+        for nid in flow._pure_node_ids:
+            node_outputs.pop(nid, None)
 
     def _normalize_scope(raw: Any) -> str:
         v = str(raw or "session").strip().lower() or "session"
@@ -58,7 +52,7 @@ def create_on_event_node_handler(
     def handler(run: Any, ctx: Any) -> "StepPlan":
         del ctx
 
-        _invalidate_pure_cache()
+        _invalidate_pure_cache(run)
 
         resolved: Dict[str, Any] = {}
         if callable(resolve_inputs):
@@ -118,18 +112,12 @@ def create_on_schedule_node_handler(
 
     from .control_adapter import _ensure_control
 
-    def _invalidate_pure_cache() -> None:
-        if flow is None:
+    def _invalidate_pure_cache(run: Any) -> None:
+        if flow is None or not flow.resolves_data_edges:
             return
-        node_outputs = getattr(flow, "_node_outputs", None)
-        pure_ids = getattr(flow, "_pure_node_ids", None)
-        if not isinstance(node_outputs, dict):
-            return
-        if not isinstance(pure_ids, (set, list, tuple)):
-            return
-        for nid in list(pure_ids):
-            if isinstance(nid, str) and nid:
-                node_outputs.pop(nid, None)
+        node_outputs = flow.run_data(run).node_outputs
+        for nid in flow._pure_node_ids:
+            node_outputs.pop(nid, None)
 
     interval_re = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)\s*$", re.IGNORECASE)
     unit_seconds: Dict[str, float] = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
@@ -164,7 +152,7 @@ def create_on_schedule_node_handler(
     def handler(run: Any, ctx: Any) -> "StepPlan":
         del ctx
 
-        _invalidate_pure_cache()
+        _invalidate_pure_cache(run)
 
         resolved: Dict[str, Any] = {}
         if callable(resolve_inputs):

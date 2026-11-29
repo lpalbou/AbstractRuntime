@@ -210,7 +210,7 @@ def test_absorbed_failure_reads_as_success_false():
         "effects": {"n1": {"ok": False, "absorbed_failure": "MEMORY_FORM requires payload.records"}}
     }
     _sync_effect_results_to_node_outputs(run, flow)
-    out = flow._node_outputs.get("n1") or {}
+    out = flow.run_data(run).node_outputs.get("n1") or {}
     assert out.get("success") is False
 
 
@@ -239,7 +239,7 @@ def test_result_sync_exposes_convenience_pins():
         }
     }
     _sync_effect_results_to_node_outputs(run, flow)
-    out = flow._node_outputs.get("n1") or {}
+    out = flow.run_data(run).node_outputs.get("n1") or {}
     assert out.get("success") is True
     assert out.get("trace_id") == "trace_abc"
     assert out.get("as_of_seq") == 42

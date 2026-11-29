@@ -9,7 +9,7 @@ from copy import deepcopy
 from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 from ..storage.artifacts import is_artifact_ref
-from .flow import Flow
+from .flow import Flow, RunData
 from .adapters.function_adapter import create_function_node_handler
 from .adapters.agent_adapter import create_agent_node_handler
 from .adapters.subflow_adapter import create_subflow_node_handler
@@ -614,13 +614,12 @@ def _create_effect_node_handler(
     # Wrap to resolve data edges before creating the effect
     def wrapped_effect_handler(run: Any, ctx: Any) -> "StepPlan":
         """Resolve data edges via executor handler, then create the proper Effect."""
-        if flow is not None and hasattr(flow, "_node_outputs") and hasattr(flow, "_data_edge_map"):
-            _sync_effect_results_to_node_outputs(run, flow)
+        run_data = _synced_run_data(run, flow)
 
         # Call the data-aware handler to resolve data edge inputs
-        # This reads from flow._node_outputs which has literal values
+        # This reads from the run's node outputs, which have the literal values
         last_output = run.vars.get("_last_output", {})
-        resolved = data_aware_handler(last_output)
+        resolved = _call_node_function(data_aware_handler, last_output, run_data)
 
         # Check if this returned a _pending_effect marker (from executor's effect handlers)
         if isinstance(resolved, dict) and "_pending_effect" in resolved:
@@ -1268,14 +1267,13 @@ def _create_visual_agent_effect_handler(
         return bucket
 
     def _resolve_inputs(run: Any) -> Dict[str, Any]:
-        if hasattr(flow, "_node_outputs") and hasattr(flow, "_data_edge_map"):
-            _sync_effect_results_to_node_outputs(run, flow)
+        run_data = _synced_run_data(run, flow)
 
         if not callable(data_aware_handler):
             return {}
         last_output = run.vars.get("_last_output", {})
         try:
-            resolved = data_aware_handler(last_output)
+            resolved = _call_node_function(data_aware_handler, last_output, run_data)
         except Exception:
             resolved = {}
         return resolved if isinstance(resolved, dict) else {}
@@ -1677,6 +1675,9 @@ def _create_visual_agent_effect_handler(
 
     def handler(run: Any, ctx: Any) -> "StepPlan":
         del ctx
+        # This node comes back here several times (subworkflow, structured output) and writes
+        # its output without resolving its inputs again: what it writes to is this run's own.
+        node_outputs = flow.run_data(run).node_outputs
 
         output_schema_cfg = agent_config.get("outputSchema") if isinstance(agent_config.get("outputSchema"), dict) else {}
         schema_enabled = bool(output_schema_cfg.get("enabled"))
@@ -1959,7 +1960,7 @@ def _create_visual_agent_effect_handler(
                     "tool_calls": 0,
                     "tool_results": 0,
                 }
-                flow._node_outputs[node_id] = {
+                node_outputs[node_id] = {
                     "response": str(out.get("response") or ""),
                     "success": False,
                     "meta": meta,
@@ -1968,7 +1969,7 @@ def _create_visual_agent_effect_handler(
                     "tool_calls": [],
                     "tool_results": [],
                 }
-                run.vars["_last_output"] = dict(flow._node_outputs.get(node_id) or {})
+                run.vars["_last_output"] = dict(node_outputs.get(node_id) or {})
                 if next_node:
                     return StepPlan(node_id=node_id, next_node=next_node)
                 return StepPlan(
@@ -2160,7 +2161,7 @@ def _create_visual_agent_effect_handler(
                 )
 
             bucket["phase"] = "subworkflow"
-            flow._node_outputs[node_id] = {
+            node_outputs[node_id] = {
                 "status": "running",
                 "task": task,
                 "context": context,
@@ -2675,7 +2676,7 @@ def _create_visual_agent_effect_handler(
 
             _set_nested(run.vars, f"_temp.effects.{node_id}", result_obj)
             bucket["phase"] = "done"
-            flow._node_outputs[node_id] = {
+            node_outputs[node_id] = {
                 "response": answer,
                 "success": bool(agent_success),
                 "meta": meta,
@@ -2685,8 +2686,8 @@ def _create_visual_agent_effect_handler(
                 "tool_results": tr,
             }
             if sub_error:
-                flow._node_outputs[node_id]["error"] = sub_error
-            run.vars["_last_output"] = dict(flow._node_outputs.get(node_id) or {})
+                node_outputs[node_id]["error"] = sub_error
+            run.vars["_last_output"] = dict(node_outputs.get(node_id) or {})
             if next_node:
                 return StepPlan(node_id=node_id, next_node=next_node)
             return StepPlan(
@@ -2752,7 +2753,7 @@ def _create_visual_agent_effect_handler(
             except Exception:
                 response_text = str(data)
 
-            flow._node_outputs[node_id] = {
+            node_outputs[node_id] = {
                 "response": response_text,
                 "data": data,
                 "success": True,
@@ -2763,7 +2764,7 @@ def _create_visual_agent_effect_handler(
                 "tool_results": tr,
             }
             bucket["output_mode"] = "structured"
-            run.vars["_last_output"] = dict(flow._node_outputs.get(node_id) or {})
+            run.vars["_last_output"] = dict(node_outputs.get(node_id) or {})
             if next_node:
                 return StepPlan(node_id=node_id, next_node=next_node)
             return StepPlan(
@@ -2812,7 +2813,7 @@ def _create_visual_function_handler(
     """Create a handler for visual flow function nodes.
 
     Visual flows use data edges for passing values between nodes. This handler:
-    1. Syncs effect results from run.vars to flow._node_outputs
+    1. Syncs effect results from run.vars to the run's node outputs
     2. Calls the wrapped function with proper input
     3. Updates _last_output for downstream nodes
     """
@@ -2828,10 +2829,9 @@ def _create_visual_function_handler(
                 return out
             return {"response": value, "success": True}
 
-        # Sync effect results from run.vars to flow._node_outputs
+        # Sync effect results from run.vars to the run's node outputs
         # This allows data edges from effect nodes to resolve correctly
-        if hasattr(flow, '_node_outputs') and hasattr(flow, '_data_edge_map'):
-            _sync_effect_results_to_node_outputs(run, flow)
+        run_data = _synced_run_data(run, flow)
 
         # Get input from _last_output (visual flow pattern)
         # or from input_key if specified
@@ -2842,8 +2842,7 @@ def _create_visual_function_handler(
             # Those pins are resolved by data edges into the per-node output cache;
             # `_last_output` only contains the previous executable node's output and
             # would drop independent file/export pins.
-            node_outputs = getattr(flow, "_node_outputs", None)
-            resolved = node_outputs.get(node_id) if isinstance(node_outputs, dict) else None
+            resolved = run_data.node_outputs.get(node_id) if run_data is not None else None
             if isinstance(resolved, dict) and resolved:
                 input_data = resolved
             else:
@@ -2933,11 +2932,12 @@ def _create_visual_function_handler(
 
         # Execute function (which is the data-aware wrapped handler)
         try:
-            result = func(input_data)
+            result = _call_node_function(func, input_data, run_data)
         except Exception as e:
             run.vars["_flow_error"] = str(e)
             run.vars["_flow_error_node"] = node_id
-            node_output = getattr(func, "_last_node_output", None)
+            # The output record the node made for THIS failure, if it made one (a Code node does).
+            node_output = getattr(e, "_visual_node_output", None)
             if isinstance(node_output, dict):
                 complete_output = dict(node_output)
                 complete_output.setdefault("success", False)
@@ -2965,7 +2965,7 @@ def _create_visual_function_handler(
 
         # Persist per-node outputs for data-edge rehydration across pause/resume.
         #
-        # Visual data edges read from `flow._node_outputs`, which is an in-memory
+        # Visual data edges read from the run's node outputs (`RunData`), which is an in-memory
         # cache. When a run pauses (ASK_USER / TOOL passthrough) and is resumed
         # in a different process, we must be able to reconstruct upstream node
         # outputs from persisted `RunState.vars`.
@@ -2978,12 +2978,8 @@ def _create_visual_function_handler(
             persisted_outputs = {}
             temp["node_outputs"] = persisted_outputs
         cache_output = result
-        try:
-            node_outputs = getattr(flow, "_node_outputs", None)
-            if isinstance(node_outputs, dict) and node_id in node_outputs:
-                cache_output = node_outputs[node_id]
-        except Exception:
-            cache_output = result
+        if run_data is not None and node_id in run_data.node_outputs:
+            cache_output = run_data.node_outputs[node_id]
         persisted_outputs[node_id] = cache_output
 
         # Also store in output_key if specified
@@ -3038,62 +3034,50 @@ def _create_visual_function_handler(
     return handler
 
 
-def _sync_effect_results_to_node_outputs(run: Any, flow: Flow) -> None:
-    """Sync effect results from run.vars to flow._node_outputs.
+def _synced_run_data(run: Any, flow: Optional[Flow]) -> Optional[RunData]:
+    """`run`'s own data on `flow`, synced with the run's effect results; None for a flow of plain callables.
+
+    A node handler starts with this and hands the result to the node function it calls
+    (`_call_node_function`): the run's data is an argument all the way down, never looked up.
+    """
+    if flow is None or not flow.resolves_data_edges:
+        return None
+    return _sync_effect_results_to_node_outputs(run, flow)
+
+
+def _call_node_function(func: Callable, input_data: Any, run_data: Optional[RunData]) -> Any:
+    """Call a flow node's function for one run.
+
+    The node functions of a flow that resolves data edges take the run's data as a second
+    argument (`visual.executor._create_data_aware_handler`); a plain callable takes its input only.
+    """
+    if run_data is None:
+        return func(input_data)
+    return func(input_data, run_data)
+
+
+def _sync_effect_results_to_node_outputs(run: Any, flow: Flow) -> RunData:
+    """Sync effect results from run.vars to the run's node outputs, and return the run's data.
 
     When an effect (like ask_user) completes, its result is stored in run.vars
-    at the result_key. But visual flow data edges read from flow._node_outputs.
-    This function syncs those results so data edges resolve correctly.
+    at the result_key. But visual flow data edges read from the run's node outputs
+    (`RunData.node_outputs`). This function syncs those results so data edges resolve correctly.
     """
-    # Attach a live reference to the current run vars so pure nodes (e.g. Get Variable)
-    # can read the up-to-date workflow state during data-edge resolution.
-    try:
-        if hasattr(run, "vars") and isinstance(run.vars, dict):
-            flow._run_vars = run.vars  # type: ignore[attr-defined]
-    except Exception:
-        pass
-
-    # IMPORTANT: `flow._node_outputs` is an in-memory cache used by the visual executor
-    # to resolve data edges (including lazy "pure" nodes like compare/subtract/concat).
+    # The node outputs are an in-memory cache used by the visual executor to resolve data
+    # edges (including lazy "pure" nodes like compare/subtract/concat).
     #
-    # A single compiled `Flow` instance can be executed by multiple `RunState`s in the
-    # same process when using subworkflows (START_SUBWORKFLOW) — especially with
-    # self-recursion or mutual recursion. In that situation, stale cached outputs from
-    # another run can break correctness (e.g. a cached `compare` result keeps a base-case
-    # from ever becoming false), leading to infinite recursion.
-    #
-    # We isolate caches per run_id by resetting the dict *in-place* when the active run
-    # changes, then rehydrating persisted outputs from `run.vars["_temp"]`.
-    node_outputs = flow._node_outputs
-    try:
-        rid = getattr(run, "run_id", None)
-        if isinstance(rid, str) and rid:
-            active = getattr(flow, "_active_run_id", None)
-            if active != rid:
-                base = getattr(flow, "_static_node_outputs", None)
-                # Backward-compat: if the baseline wasn't set (older flows), infer it
-                # on first use — at this point it should contain only literal nodes.
-                if not isinstance(base, dict):
-                    base = dict(node_outputs) if isinstance(node_outputs, dict) else {}
-                    try:
-                        flow._static_node_outputs = dict(base)  # type: ignore[attr-defined]
-                    except Exception:
-                        pass
-                if isinstance(node_outputs, dict):
-                    node_outputs.clear()
-                    if isinstance(base, dict):
-                        node_outputs.update(base)
-                try:
-                    flow._active_run_id = rid  # type: ignore[attr-defined]
-                except Exception:
-                    pass
-    except Exception:
-        # Best-effort; never let cache isolation break execution.
-        pass
+    # A single compiled `Flow` instance is executed by many `RunState`s in the same process:
+    # several runs of one workflow ticking on different threads at the same moment, and
+    # subworkflows (START_SUBWORKFLOW) with self-recursion or mutual recursion. So the cache
+    # is the run's own (`Flow.run_data`), never the flow's. It is rebuilt here from the
+    # persisted outputs in `run.vars["_temp"]`: which is also how a run resumed later, or in
+    # another process, gets it back.
+    run_data = flow.run_data(run)
+    node_outputs = run_data.node_outputs
 
     temp_data = run.vars.get("_temp", {})
     if not isinstance(temp_data, dict):
-        return
+        return run_data
 
     # Restore persisted outputs for executed (non-effect) nodes.
     persisted = temp_data.get("node_outputs")
@@ -4109,6 +4093,8 @@ def _sync_effect_results_to_node_outputs(run: Any, flow: Flow) -> None:
         if flow_node.output_key and mapped_value is not None:
             _set_nested(run.vars, flow_node.output_key, mapped_value)
 
+    return run_data
+
 
 def _set_nested(target: Dict[str, Any], dotted_key: str, value: Any) -> None:
     """Set nested dict value using dot notation."""
@@ -4509,17 +4495,15 @@ def compile_flow(flow: Flow) -> "WorkflowSpec":
             ) -> StepPlan:
                 # Join Exec is the canonical re-entry boundary for wiring-based loops.
                 # Invalidate cached pure node outputs so trajectory-dependent pins recompute.
-                if flow is not None and _pure_ids and hasattr(flow, "_node_outputs") and hasattr(flow, "_data_edge_map"):
-                    _sync_effect_results_to_node_outputs(run, flow)
-                    node_outputs = getattr(flow, "_node_outputs", None)
-                    if isinstance(node_outputs, dict):
+                if _pure_ids:
+                    run_data = _synced_run_data(run, flow)
+                    if run_data is not None:
                         for nid in _pure_ids:
-                            node_outputs.pop(nid, None)
+                            run_data.node_outputs.pop(nid, None)
 
                 plan = _base(run, ctx)
 
-                if flow is not None and hasattr(flow, "_node_outputs") and hasattr(flow, "_data_edge_map"):
-                    _sync_effect_results_to_node_outputs(run, flow)
+                _synced_run_data(run, flow)
                 return plan
 
             handlers[node_id] = _wrapped_join
@@ -4531,7 +4515,7 @@ def compile_flow(flow: Flow) -> "WorkflowSpec":
 
             # Precompute upstream pure-node ids for cache invalidation (best-effort).
             #
-            # Pure nodes (e.g. concat/split/break_object) are cached in `flow._node_outputs`.
+            # Pure nodes (e.g. concat/split/break_object) are cached in the run's node outputs.
             # Inside a Loop, the inputs to those pure nodes often change per-iteration
             # (index/item, evolving scratchpad vars, etc.). If we don't invalidate, the
             # loop body may reuse stale values from iteration 0.
@@ -4543,13 +4527,12 @@ def compile_flow(flow: Flow) -> "WorkflowSpec":
                 _handler: Any = loop_data_handler,
                 _node_id: str = node_id,
             ) -> list[Any]:
-                if flow is not None and hasattr(flow, "_node_outputs") and hasattr(flow, "_data_edge_map"):
-                    _sync_effect_results_to_node_outputs(run, flow)
+                run_data = _synced_run_data(run, flow)
                 if not callable(_handler):
                     return []
                 last_output = run.vars.get("_last_output", {})
                 try:
-                    resolved = _handler(last_output)
+                    resolved = _call_node_function(_handler, last_output, run_data)
                 except Exception as e:
                     # Surface this as a workflow error (don't silently treat as empty).
                     try:
@@ -4584,18 +4567,16 @@ def compile_flow(flow: Flow) -> "WorkflowSpec":
                 _pure_ids: set[str] = pure_ids,
             ) -> StepPlan:
                 # Ensure pure nodes feeding the loop body are re-evaluated per iteration.
-                if flow is not None and _pure_ids and hasattr(flow, "_node_outputs") and hasattr(flow, "_data_edge_map"):
-                    _sync_effect_results_to_node_outputs(run, flow)
-                    node_outputs = getattr(flow, "_node_outputs", None)
-                    if isinstance(node_outputs, dict):
+                if _pure_ids:
+                    run_data = _synced_run_data(run, flow)
+                    if run_data is not None:
                         for nid in _pure_ids:
-                            node_outputs.pop(nid, None)
+                            run_data.node_outputs.pop(nid, None)
                 plan = _base(run, ctx)
                 # The loop scheduler persists `{item,index,total}` into run.vars, but
-                # UI node_complete events read from `flow._node_outputs`. Sync after
+                # UI node_complete events read the run's node outputs. Sync after
                 # scheduling so observability reflects the current iteration.
-                if flow is not None and hasattr(flow, "_node_outputs") and hasattr(flow, "_data_edge_map"):
-                    _sync_effect_results_to_node_outputs(run, flow)
+                _synced_run_data(run, flow)
                 return plan
 
             handlers[node_id] = _wrapped_loop
@@ -4649,21 +4630,18 @@ def compile_flow(flow: Flow) -> "WorkflowSpec":
                 _node_id: str = node_id,
                 _upstream_pure: set[str] = upstream_pure,
             ) -> bool:
-                if flow is not None and hasattr(flow, "_node_outputs") and hasattr(flow, "_data_edge_map"):
-                    _sync_effect_results_to_node_outputs(run, flow)
+                run_data = _synced_run_data(run, flow)
+                if run_data is not None:
                     # Ensure pure nodes feeding the condition are re-evaluated per iteration.
-                    if _upstream_pure and hasattr(flow, "_node_outputs"):
-                        node_outputs = getattr(flow, "_node_outputs", None)
-                        if isinstance(node_outputs, dict):
-                            for nid in _upstream_pure:
-                                node_outputs.pop(nid, None)
+                    for nid in _upstream_pure:
+                        run_data.node_outputs.pop(nid, None)
 
                 if not callable(_handler):
                     return False
 
                 last_output = run.vars.get("_last_output", {})
                 try:
-                    resolved = _handler(last_output)
+                    resolved = _call_node_function(_handler, last_output, run_data)
                 except Exception as e:
                     try:
                         run.vars["_flow_error"] = f"While condition resolution failed: {e}"
@@ -4691,17 +4669,15 @@ def compile_flow(flow: Flow) -> "WorkflowSpec":
                 _pure_ids: set[str] = pure_ids,
             ) -> StepPlan:
                 # Ensure pure nodes feeding the loop body are re-evaluated per iteration.
-                if flow is not None and _pure_ids and hasattr(flow, "_node_outputs") and hasattr(flow, "_data_edge_map"):
-                    _sync_effect_results_to_node_outputs(run, flow)
-                    node_outputs = getattr(flow, "_node_outputs", None)
-                    if isinstance(node_outputs, dict):
+                if _pure_ids:
+                    run_data = _synced_run_data(run, flow)
+                    if run_data is not None:
                         for nid in _pure_ids:
-                            node_outputs.pop(nid, None)
+                            run_data.node_outputs.pop(nid, None)
                 plan = _base(run, ctx)
                 # While scheduler persists `index` into run.vars; sync so WS/UI
                 # node_complete events show the latest iteration count.
-                if flow is not None and hasattr(flow, "_node_outputs") and hasattr(flow, "_data_edge_map"):
-                    _sync_effect_results_to_node_outputs(run, flow)
+                _synced_run_data(run, flow)
                 return plan
 
             handlers[node_id] = _wrapped_while
@@ -4720,13 +4696,12 @@ def compile_flow(flow: Flow) -> "WorkflowSpec":
                 _handler: Any = for_data_handler,
                 _node_id: str = node_id,
             ) -> Dict[str, Any]:
-                if flow is not None and hasattr(flow, "_node_outputs") and hasattr(flow, "_data_edge_map"):
-                    _sync_effect_results_to_node_outputs(run, flow)
+                run_data = _synced_run_data(run, flow)
                 if not callable(_handler):
                     return {}
                 last_output = run.vars.get("_last_output", {})
                 try:
-                    resolved = _handler(last_output)
+                    resolved = _call_node_function(_handler, last_output, run_data)
                 except Exception as e:
                     try:
                         run.vars["_flow_error"] = f"For range resolution failed: {e}"
@@ -4751,17 +4726,15 @@ def compile_flow(flow: Flow) -> "WorkflowSpec":
                 _pure_ids: set[str] = pure_ids,
             ) -> StepPlan:
                 # Ensure pure nodes feeding the loop body are re-evaluated per iteration.
-                if flow is not None and _pure_ids and hasattr(flow, "_node_outputs") and hasattr(flow, "_data_edge_map"):
-                    _sync_effect_results_to_node_outputs(run, flow)
-                    node_outputs = getattr(flow, "_node_outputs", None)
-                    if isinstance(node_outputs, dict):
+                if _pure_ids:
+                    run_data = _synced_run_data(run, flow)
+                    if run_data is not None:
                         for nid in _pure_ids:
-                            node_outputs.pop(nid, None)
+                            run_data.node_outputs.pop(nid, None)
                 plan = _base(run, ctx)
                 # For scheduler persists `{i,index,total}` into run.vars; sync so
                 # WS/UI node_complete events show the current iteration.
-                if flow is not None and hasattr(flow, "_node_outputs") and hasattr(flow, "_data_edge_map"):
-                    _sync_effect_results_to_node_outputs(run, flow)
+                _synced_run_data(run, flow)
                 return plan
 
             handlers[node_id] = _wrapped_for
@@ -4774,13 +4747,12 @@ def compile_flow(flow: Flow) -> "WorkflowSpec":
                 run: Any,
                 _handler: Any = on_event_data_handler,
             ) -> Dict[str, Any]:
-                if flow is not None and hasattr(flow, "_node_outputs") and hasattr(flow, "_data_edge_map"):
-                    _sync_effect_results_to_node_outputs(run, flow)
+                run_data = _synced_run_data(run, flow)
                 if not callable(_handler):
                     return {}
                 last_output = run.vars.get("_last_output", {})
                 try:
-                    resolved = _handler(last_output)
+                    resolved = _call_node_function(_handler, last_output, run_data)
                 except Exception:
                     resolved = {}
                 return resolved if isinstance(resolved, dict) else {}
@@ -4813,13 +4785,12 @@ def compile_flow(flow: Flow) -> "WorkflowSpec":
                 run: Any,
                 _handler: Any = on_schedule_data_handler,
             ) -> Dict[str, Any]:
-                if flow is not None and hasattr(flow, "_node_outputs") and hasattr(flow, "_data_edge_map"):
-                    _sync_effect_results_to_node_outputs(run, flow)
+                run_data = _synced_run_data(run, flow)
                 if not callable(_handler):
                     return {}
                 last_output = run.vars.get("_last_output", {})
                 try:
-                    resolved = _handler(last_output)
+                    resolved = _call_node_function(_handler, last_output, run_data)
                 except Exception:
                     resolved = {}
                 return resolved if isinstance(resolved, dict) else {}
@@ -4851,13 +4822,12 @@ def compile_flow(flow: Flow) -> "WorkflowSpec":
                 run: Any,
                 _handler: Any = emit_data_handler,
             ) -> Dict[str, Any]:
-                if flow is not None and hasattr(flow, "_node_outputs") and hasattr(flow, "_data_edge_map"):
-                    _sync_effect_results_to_node_outputs(run, flow)
+                run_data = _synced_run_data(run, flow)
                 if not callable(_handler):
                     return {}
                 last_output = run.vars.get("_last_output", {})
                 try:
-                    resolved = _handler(last_output)
+                    resolved = _call_node_function(_handler, last_output, run_data)
                 except Exception:
                     resolved = {}
                 return resolved if isinstance(resolved, dict) else {}
@@ -4993,9 +4963,7 @@ def compile_flow(flow: Flow) -> "WorkflowSpec":
             #
             # VisualFlow callables (builtins/code/function/etc.) need data-edge awareness, `_last_output`
             # pipelining, and persisted node outputs for pause/resume, so they use the visual handler.
-            is_visual_flow = bool(
-                hasattr(flow, "_data_edge_map") and hasattr(flow, "_node_outputs")
-            ) or isinstance(visual_type, str)
+            is_visual_flow = flow.resolves_data_edges or isinstance(visual_type, str)
 
             if not is_visual_flow:
                 handlers[node_id] = create_function_node_handler(

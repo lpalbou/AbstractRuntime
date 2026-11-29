@@ -1,6 +1,6 @@
 # AbstractRuntime
 
-**Release 0.22.1:** two runs of the same workflow no longer read each other's data: a run's node outputs and variables live with the run, a workflow's fixed values (literal lists and objects, variable defaults) are copied for each run, and a node that fails records its own failure. Requires AbstractCore 2.41.0: `shell_exec` and `shell_write_stdin` return a structured result, a command that fails or times out is a failed tool result that keeps its output, and the MCP worker sends that output to its client. See [CHANGELOG.md](CHANGELOG.md).
+**Release 0.22.1:** two runs of the same workflow no longer read each other's data: a run's node outputs and variables live with the run, a workflow's fixed values (literal lists and objects, variable defaults) are copied for each run, and a node that fails records its own failure. Requires AbstractCore 2.41.0: `shell_exec` and `shell_write_stdin` return a structured result, a command that fails or times out is a failed tool result that keeps its output, and every place that shows a tool result (the Agent node's transcript, the Call Tool node, Format Tool Results, the MCP worker) shows what the command printed. See [CHANGELOG.md](CHANGELOG.md).
 
 **AbstractRuntime** is a durable workflow runtime (interrupt → checkpoint → resume) with an append-only execution ledger.
 

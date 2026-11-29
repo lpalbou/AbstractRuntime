@@ -8,6 +8,7 @@ import re
 from copy import deepcopy
 from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 
+from ..rendering.tool_results import tool_result_text
 from ..storage.artifacts import is_artifact_ref
 from .flow import Flow, RunData
 from .adapters.function_adapter import create_function_node_handler
@@ -2559,20 +2560,13 @@ def _create_visual_agent_effect_handler(
                                 output = r.get("output")
                                 error = r.get("error")
 
-                                try:
-                                    rendered_out = json.dumps(output, ensure_ascii=False, indent=2) if isinstance(output, (dict, list)) else str(output or "")
-                                except Exception:
-                                    rendered_out = "" if output is None else str(output)
-                                rendered_out = rendered_out.strip()
-
-                                if success:
-                                    details = rendered_out
-                                elif isinstance(output, (dict, list)) and rendered_out:
-                                    # Backlog 1005: a failed call that reported a structured explanation (the
-                                    # backends tried, a hint) shows it to the model after the error line.
-                                    details = "\n".join(part for part in (str(error or "").strip(), rendered_out) if part)
-                                else:
-                                    details = str(error or rendered_out).strip()
+                                # The one rule (`rendering.tool_results`): the tool's own text when it has
+                                # one (a command: what it printed and its failure line, not a JSON dump of
+                                # its fields); else the output, after the error sentence for a failure
+                                # (backlog 1005: the backends tried, a hint).
+                                details = tool_result_text(
+                                    output=output, error=error, failed=not success, json_indent=2
+                                ).strip()
                                 if args is not None:
                                     try:
                                         args_txt = json.dumps(args, ensure_ascii=False, sort_keys=True)
@@ -3519,7 +3513,11 @@ def _sync_effect_results_to_node_outputs(run: Any, flow: Flow) -> RunData:
                 elif isinstance(first, dict):
                     ok = first.get("success") is True
                     current["success"] = ok
-                    current["result"] = first.get("output") if ok else (first.get("error") or "Tool execution failed")
+                    # A failed call's `result` is what it reads as (`rendering.tool_results`): for a
+                    # command, what it printed and its failure line; `raw` keeps the whole outcome.
+                    current["result"] = first.get("output") if ok else tool_result_text(
+                        output=first.get("output"), error=first.get("error"), failed=True
+                    )
                 else:
                     current["success"] = False
                     current["result"] = "Missing tool result"

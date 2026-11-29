@@ -47,9 +47,9 @@ except ImportError as exc:  # pragma: no cover - import-time dependency guard
 
 if _version_tuple(_abstractcore_version) < _MIN_ABSTRACTCORE_VERSION:  # pragma: no cover - environment guard
     raise ImportError(
-        f"abstractruntime.integrations.abstractcore requires abstractcore>={_MIN_ABSTRACTCORE_VERSION_TEXT} "
-        f"for the current server-auth, provider-key, generated-media, and capability-catalog contracts; "
-        f"found abstractcore {_abstractcore_version}."
+        f"abstractruntime.integrations.abstractcore requires abstractcore>={_MIN_ABSTRACTCORE_VERSION_TEXT}: "
+        f"this AbstractRuntime declares and is tested with that version (structured shell results: a failed "
+        f"command is a failed tool result); found abstractcore {_abstractcore_version}."
     )
 
 

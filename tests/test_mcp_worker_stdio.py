@@ -45,7 +45,7 @@ def test_mcp_worker_list_and_call(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# A failed call: the client reads what the tool itself says, not only the error sentence
+# What the client reads is what the tool result reads as (`rendering.tool_results`)
 # ---------------------------------------------------------------------------
 
 def _command_like(command: str) -> dict:
@@ -60,7 +60,7 @@ def _command_like(command: str) -> dict:
 
 
 def _timed_out_like(command: str) -> dict:
-    """Shaped like `shell_exec`'s result for a timeout: `rendered` does not contain the error sentence."""
+    """Shaped like `shell_exec`'s result for a timeout: `rendered` is its timed-out notice and the output so far."""
     return {
         "success": False,
         "error": "Command timed out after 2s; the session survives",
@@ -79,11 +79,26 @@ def _plain(text: str) -> str:
     return "Error: nothing to do"
 
 
+def _succeeded_like(command: str) -> dict:
+    """Shaped like `shell_exec`'s result for a command that succeeds."""
+    return {"success": True, "error": None, "command": command, "exit_code": 0, "rendered": "exit_code: 0\nalpha\nbeta\n"}
+
+
+def _object(key: str) -> dict:
+    return {"key": key, "items": [1, 2]}
+
+
+def _error_object(code: int) -> dict:
+    """A provider's error body handed back as it came: `error` is an object."""
+    return {"error": {"code": code, "reasons": ["quota"]}}
+
+
 def _worker_state():
     from abstractruntime.integrations.abstractcore.mcp_worker import McpWorkerState
     from abstractruntime.integrations.abstractcore.tool_executor import MappingToolExecutor
 
-    tool_map = {"command_like": _command_like, "timed_out_like": _timed_out_like, "explained": _explained, "plain": _plain}
+    tool_map = {"command_like": _command_like, "timed_out_like": _timed_out_like, "explained": _explained, "plain": _plain,
+                "succeeded_like": _succeeded_like, "object": _object, "error_object": _error_object}
     return McpWorkerState(tools=[], executor=MappingToolExecutor(tool_map))
 
 
@@ -107,14 +122,13 @@ def test_mcp_worker_failed_call_sends_the_tools_own_text() -> None:
     failed = _call(state, "command_like", {"command": "cargo build"})
     assert failed["isError"] is True
     assert failed["content"] == [{"type": "text", "text": _command_like("cargo build")["rendered"]}]
+    assert failed["structuredContent"] == _command_like("cargo build")  # the whole result, where MCP puts it
 
-    # A text that does not say why the call failed comes after the error sentence.
+    # A timed-out command: its text is its notice and the output so far, as the tool wrote it.
     timed_out = _call(state, "timed_out_like", {"command": "sleep 30"})
     assert timed_out["isError"] is True
-    assert timed_out["content"][0]["text"] == (
-        "Command timed out after 2s; the session survives\n"
-        "[timed out — the foreground process may still be running.]\nstarted"
-    )
+    assert timed_out["content"][0]["text"] == "[timed out — the foreground process may still be running.]\nstarted"
+    assert timed_out["structuredContent"]["error"] == "Command timed out after 2s; the session survives"
 
     # Any other structured failure: the error line, then the tool's explanation as JSON.
     explained = _call(state, "explained", {"query": "q"})
@@ -126,6 +140,35 @@ def test_mcp_worker_failed_call_sends_the_tools_own_text() -> None:
     # A failure with nothing but its sentence is that sentence.
     plain = _call(state, "plain", {"text": "x"})
     assert plain == {"content": [{"type": "text", "text": "nothing to do"}], "isError": True}
+
+
+def test_mcp_worker_successful_call_sends_the_tools_own_text_and_the_object() -> None:
+    import json
+
+    state = _worker_state()
+
+    # A command that succeeds reads as its text (not as a JSON dump with that text escaped inside).
+    ok = _call(state, "succeeded_like", {"command": "printf"})
+    assert ok["isError"] is False
+    assert ok["content"] == [{"type": "text", "text": "exit_code: 0\nalpha\nbeta"}]
+    assert ok["structuredContent"] == _succeeded_like("printf")
+
+    # An object without a text of its own: JSON as before, and the object itself.
+    obj = _call(state, "object", {"key": "k"})
+    assert obj["isError"] is False and json.loads(obj["content"][0]["text"]) == _object("k")
+    assert obj["structuredContent"] == _object("k")
+
+
+def test_mcp_worker_answers_a_tool_whose_error_is_an_object() -> None:
+    """`{"error": {...}}` is a failed call (it used to raise `TypeError: unhashable type` in the executor)."""
+    import json
+
+    result = _call(_worker_state(), "error_object", {"code": 429})
+
+    assert result["isError"] is True
+    sentence, _, rest = result["content"][0]["text"].partition("\n")
+    assert json.loads(sentence) == {"code": 429, "reasons": ["quota"]}
+    assert json.loads(rest) == _error_object(429)
 
 
 def test_mcp_worker_failed_call_keeps_its_output_through_the_remote_executor() -> None:
@@ -146,3 +189,6 @@ def test_mcp_worker_failed_call_keeps_its_output_through_the_remote_executor() -
     lines = result["error"].splitlines()
     assert lines[0] == "exit_code: 1" and "error[E0425]: not found" in lines
     assert lines[-1].endswith("Command failed (exit code 1)")
+
+    ok = executor.execute(tool_calls=[{"name": "mcp::srv::succeeded_like", "arguments": {"command": "printf"}, "call_id": "c2"}])
+    assert ok["results"][0]["success"] is True and ok["results"][0]["output"] == "exit_code: 0\nalpha\nbeta"

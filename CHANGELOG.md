@@ -37,8 +37,8 @@ Unreleased changes live in [`changelog.d/`](changelog.d/README.md), one file per
   code, what the command printed and the failure line; after a timeout, a timed-out notice and what was printed so
   far. AbstractCore keeps the start and the end of a long failing output, so that text stays inline in the
   ledger. Code that read the result of `shell_exec` or `shell_write_stdin` as text reads `output["rendered"]`. A
-  VisualFlow Call Tool node on a failing `shell_exec` now gives `success: false` with the error sentence as its
-  `result`; the whole outcome is on `raw`. `execute_command` already returned a dict; with this AbstractCore a
+  VisualFlow Call Tool node on a failing `shell_exec` now gives `success: false`, and its `result` is the text
+  the command printed with its failure line; the whole outcome is on `raw`. `execute_command` already returned a dict; with this AbstractCore a
   failing stage of a pipeline fails it too. `abstractruntime.integrations.abstractcore` refuses an older
   AbstractCore when it is imported, with a sentence naming the version it found.
 
@@ -75,16 +75,27 @@ Unreleased changes live in [`changelog.d/`](changelog.d/README.md), one file per
 - **A Code node's execution record names the permission mode of its own run** (`visual/executor.py`). When the
   mode comes from a pin and two runs executed the same Code node at the same moment, the record of one could
   show the mode of the other.
-- **A failed command is shown with what it printed** (`integrations/abstractcore/mcp_worker.py`,
-  `visualflow_compiler/visual/builtins.py`). Two places showed a failed tool call as its error sentence alone
-  (`Command failed (exit code 1)`): what the command had printed, which is where the reason is, was dropped.
-  `abstractruntime-mcp-worker` answered its client that way, and the Format Tool Results node wrote its line
-  that way. That was already so for `execute_command`, and AbstractCore 2.41.0 would have made it so for
-  `shell_exec`. Both now show what the tool itself says: its `rendered` text when it has one (for a command: the
-  exit code, the output and the failure line, the text an agent reads when the tool runs in its own process),
-  after the error sentence when that text does not contain it (a timed-out command). The worker sends any other
-  structured output as JSON after the error sentence, and a failure with nothing else as its error sentence;
-  `isError` is unchanged. Through `McpToolExecutor`, a failed call has no `output`: its `error` is that text.
+- **A failed command is shown with what it printed, everywhere** (`rendering/tool_results.py`, used by
+  `integrations/abstractcore/mcp_worker.py`, `visualflow_compiler/compiler.py`,
+  `visualflow_compiler/visual/builtins.py`, `rendering/agent_trace_report.py`). Several places turn a tool result
+  into text, and each had its own way. A failed call was its error sentence alone (`Command failed (exit code 1)`)
+  for an MCP client of `abstractruntime-mcp-worker`, on the Call Tool node's `result` and in the Format Tool
+  Results line: what the command had printed, which is where the reason is, was dropped. The Agent node's
+  transcript, which the model reads on its next turn, showed a command's result as a JSON dump of its fields with
+  the output escaped inside. That was already so for `execute_command`, and AbstractCore 2.41.0 would have made
+  it so for `shell_exec`. There is now one rule, in one function (`tool_result_text`): when the tool's output
+  has a `rendered` text, the result reads as that text (for a command: the exit code, what it printed, and its
+  failure line or its timed-out notice; the text AbstractAgent's loops show); otherwise a failure reads as its
+  error sentence followed by its output (JSON for an object or a list), and a success as its output. The MCP
+  worker, the Agent node's transcript, the Call Tool node's `result` for a failed call, Format Tool Results and
+  the agent trace report all use it. For the MCP worker this also means a successful command reaches the client
+  as its text again, and an output that is an object is sent whole as `structuredContent` next to the text;
+  `isError` is unchanged. A successful Call Tool `result` is the tool's output, as before. Through
+  `McpToolExecutor`, a failed call has no `output`: its `error` is that text.
+- **A tool whose `error` is an object or a list gives a failed result** (`integrations/abstractcore/tool_executor.py`).
+  A tool that returned `{"error": {...}}` (a provider's error body, for example) made the tool executor raise
+  `TypeError: unhashable type` instead of returning a result. It is now a failed tool result whose `error` is
+  that value as JSON.
 
 ## [0.22.0] - 2026-11-28
 

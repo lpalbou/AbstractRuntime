@@ -45,20 +45,23 @@ abstractruntime-mcp-worker --transport http --toolsets files --http-allow-origin
 
 ## Tool results
 
-`tools/call` answers with one text item and `isError`:
+`tools/call` answers with one text item and `isError` (`true` when the call failed). The text is what the tool
+result reads as, by the rule every Runtime presenter uses (`abstractruntime.rendering.tool_results.tool_result_text`):
 
-- A call that succeeds: `isError: false`. The text is the tool's output: as it is when the tool returns text, as
-  JSON when it returns an object or a list.
-- A call that fails: `isError: true`. The text is what the tool itself says about the failure. When the tool's
-  result has a `rendered` text (a command run by `execute_command` or `shell_exec` that exits with a non-zero
-  code, fails in a pipeline or times out; a refused `fetch_url`), it is that text: for a command, the exit code,
-  what it printed and the failure line, the text an agent reads when the tool runs in its own process. When that
-  text does not contain the error sentence (a timed-out command), the error sentence comes first, on its own
-  line. A tool that fails with a structured output and no `rendered` text sends the error sentence, then that
-  output as JSON on the next line. A failure with nothing else is its error sentence.
+- The tool's output has a `rendered` text (`execute_command`, `shell_exec`, `fetch_url`, ...): the text is
+  `rendered`, for a success and for a failure. For a command that is the exit code, what it printed, and for a
+  failure its failure line (`❌ Command failed (exit code 1)`) or its timed-out notice: the text an agent reads
+  when the tool runs in its own process.
+- Otherwise, a call that succeeds sends its output: as it is when the tool returns text, as JSON when it returns
+  an object or a list. A call that fails sends its error sentence, then its output on the next line (JSON for an
+  object or a list). A failure with nothing else is its error sentence.
 
-`McpToolExecutor` (the Runtime's client of such a worker) records a failed call as a failed tool result with no
-`output`; its `error` is that text.
+When the output is an object, the result also carries it whole as `structuredContent` (the exit code, the
+`sandbox` record and the other fields of a command result are there).
+
+`McpToolExecutor` (the Runtime's client of such a worker) reads the text: a successful call's `output` is that
+text (parsed when it is JSON), and a failed call is a failed tool result with no `output` whose `error` is that
+text.
 
 ## Security notes
 

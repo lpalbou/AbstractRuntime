@@ -218,22 +218,170 @@ def test_a_long_failing_output_stays_inline_with_its_head_and_its_end(monkeypatc
     assert "output_offloaded_artifact_ids" not in r and store.list_all() == []
 
 
-def test_a_failed_command_reaches_an_mcp_client_with_its_output():
-    """The MCP worker sends a failed call's own text (`rendered`), not only its error sentence."""
+# ---------------------------------------------------------------------------
+# One presenter (`rendering.tool_results`): what a real `shell_exec` result reads as, everywhere
+# ---------------------------------------------------------------------------
+
+_FAILING = "echo building; echo 'error[E0425]: not found' >&2; (exit 3)"
+_SUCCEEDING = "printf 'alpha\\nbeta\\n'"
+
+
+def _real_results() -> tuple:
+    """(failed, succeeded): two real `shell_exec` results through the TOOL_CALLS handler."""
+    handler = _handler()
+    run = RunState.new(workflow_id="wf", entry_node="n", session_id="s1", vars={})
+    failed = _run_effect(handler, run, _shell_effect(_FAILING, call_id="c1"))
+    ok = _run_effect(handler, run, _shell_effect(_SUCCEEDING, call_id="c2"))
+    assert failed["success"] is False and ok["success"] is True
+    return failed, ok
+
+
+def _assert_failed_text(text: str) -> None:
+    lines = text.splitlines()
+    assert "exit_code: 3" in lines and "building" in lines and "error[E0425]: not found" in lines
+    assert lines[-1].endswith("Command failed (exit code 3)")
+    assert '"rendered"' not in text and "\\n" not in text  # the text itself, not a dump with it escaped inside
+
+
+def _assert_ok_text(text: str) -> None:
+    lines = text.splitlines()
+    assert "exit_code: 0" in lines and "alpha" in lines and "beta" in lines
+    assert '"rendered"' not in text and "\\n" not in text
+
+
+def test_mcp_worker_sends_what_the_command_printed():
     state = McpWorkerState(tools=[], executor=_executor())
-    try:
+
+    def call(command: str) -> Dict[str, Any]:
         response = handle_mcp_request(
             req={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                 "params": {"name": "shell_exec", "arguments": {"command": "echo building; echo oops >&2; (exit 2)"}}},
+                 "params": {"name": "shell_exec", "arguments": {"command": command}}},
             state=state,
         )
+        return response["result"]
+
+    try:
+        failed, ok = call(_FAILING), call(_SUCCEEDING)
     finally:
         shell_close()
-    result = response["result"]
-    assert result["isError"] is True
-    lines = result["content"][0]["text"].splitlines()
-    assert "exit_code: 2" in lines and "building" in lines and "oops" in lines
-    assert lines[-1].endswith("Command failed (exit code 2)")
+    assert failed["isError"] is True
+    _assert_failed_text(failed["content"][0]["text"])
+    assert failed["structuredContent"]["exit_code"] == 3 and failed["structuredContent"]["success"] is False
+    assert ok["isError"] is False
+    _assert_ok_text(ok["content"][0]["text"])
+    assert ok["structuredContent"]["exit_code"] == 0 and ok["structuredContent"]["command"] == _SUCCEEDING
+
+
+def test_format_tool_results_shows_what_the_command_printed():
+    from abstractruntime.visualflow_compiler.visual.builtins import data_format_tool_results
+
+    failed, ok = _real_results()
+
+    failed_head, _, failed_text = data_format_tool_results({"tool_results": [failed]}).partition(" : ")
+    assert failed_head.endswith("[FAILURE]")
+    _assert_failed_text(failed_text)
+    ok_head, _, ok_text = data_format_tool_results({"tool_results": [ok]}).partition(" : ")
+    assert ok_head.endswith("[SUCCESS]")
+    _assert_ok_text(ok_text)
+
+
+def test_agent_node_transcript_shows_what_the_command_printed():
+    """What the model reads on its next turn: the command's text, not a JSON dump of the result's fields."""
+    from abstractruntime.visualflow_compiler.compiler import compile_visualflow
+
+    failed, ok = _real_results()
+    spec = compile_visualflow({"id": "t", "name": "t", "entryNode": "node-agent", "edges": [],
+                               "nodes": [{"id": "node-agent", "type": "agent", "data": {"agentConfig": {}}}]})
+    run = RunState.new(workflow_id=spec.workflow_id, entry_node="node-agent", vars={"context": {}})
+    run.vars["_temp"] = {"agent": {"node-agent": {
+        "phase": "subworkflow",
+        "resolved_inputs": {"task": "Build it.", "context": {}, "provider": "lmstudio", "model": "dummy",
+                            "include_context": True, "tools": ["shell_exec"]},
+        "sub": {"sub_run_id": "sub-1", "output": {"answer": "Done.", "iterations": 2}, "node_traces": {"act": {"steps": [{
+            "ts": "2026-01-13T00:00:00+00:00", "node_id": "act", "status": "completed",
+            "effect": {"type": "tool_calls", "payload": {"tool_calls": [
+                {"name": "shell_exec", "arguments": {"command": _FAILING}, "call_id": "c1"},
+                {"name": "shell_exec", "arguments": {"command": _SUCCEEDING}, "call_id": "c2"}]}},
+            "result": {"results": [failed, ok]},
+        }]}}},
+    }}}
+
+    spec.nodes["node-agent"](run, None)
+
+    observations = [m["content"] for m in run.vars["context"]["messages"]
+                    if (m.get("metadata") or {}).get("kind") == "tool_observation"]
+    assert len(observations) == 2
+    assert observations[0].startswith("[shell_exec]: Error: args=")
+    _assert_failed_text(observations[0].partition("\n")[2])  # after the args line
+    assert observations[1].startswith("[shell_exec]: args=")
+    _assert_ok_text(observations[1].partition("\n")[2])
+
+
+def _call_tool_flow(command: str) -> Dict[str, Any]:
+    return {
+        "id": "call-shell", "name": "call-shell", "entryNode": "node-1",
+        "nodes": [
+            {"id": "node-1", "type": "on_flow_start",
+             "data": {"inputs": [], "outputs": [{"id": "exec-out", "label": "", "type": "execution"}]}},
+            {"id": "node-2", "type": "call_tool", "data": {
+                "inputs": [{"id": "exec-in", "label": "", "type": "execution"},
+                           {"id": "tool_call", "label": "tool_call", "type": "object"},
+                           {"id": "allowed_tools", "label": "allowed_tools", "type": "array"}],
+                "outputs": [{"id": "exec-out", "label": "", "type": "execution"},
+                            {"id": "result", "label": "result", "type": "any"},
+                            {"id": "success", "label": "success", "type": "boolean"}],
+                "pinDefaults": {"tool_call": {"name": "shell_exec", "arguments": {"command": command}, "call_id": "c1"},
+                                "allowed_tools": ["shell_exec"]}}},
+            {"id": "node-3", "type": "on_flow_end", "data": {
+                "inputs": [{"id": "exec-in", "label": "", "type": "execution"},
+                           {"id": "tool_result", "label": "tool_result", "type": "any"},
+                           {"id": "tool_success", "label": "tool_success", "type": "boolean"}],
+                "outputs": []}},
+        ],
+        "edges": [
+            {"id": "e1", "source": "node-1", "target": "node-2", "sourceHandle": "exec-out", "targetHandle": "exec-in"},
+            {"id": "e2", "source": "node-2", "target": "node-3", "sourceHandle": "exec-out", "targetHandle": "exec-in"},
+            {"id": "e3", "source": "node-2", "target": "node-3", "sourceHandle": "result", "targetHandle": "tool_result"},
+            {"id": "e4", "source": "node-2", "target": "node-3", "sourceHandle": "success", "targetHandle": "tool_success"},
+        ],
+    }
+
+
+def test_call_tool_node_result_is_what_the_command_printed():
+    from abstractruntime.visualflow_compiler import compile_visualflow
+
+    def run_flow(command: str) -> Dict[str, Any]:
+        runtime = _runtime_with_shell()
+        spec = compile_visualflow(_call_tool_flow(command))
+        state = runtime.tick(workflow=spec, run_id=runtime.start(workflow=spec, vars={}))
+        assert state.status == RunStatus.COMPLETED
+        return state.output
+
+    failed = run_flow(_FAILING)
+    assert failed["tool_success"] is False and isinstance(failed["tool_result"], str)
+    _assert_failed_text(failed["tool_result"])
+
+    ok = run_flow(_SUCCEEDING)  # a success keeps the tool's object, as before
+    assert ok["tool_success"] is True and ok["tool_result"]["exit_code"] == 0
+    _assert_ok_text(ok["tool_result"]["rendered"])
+
+
+def test_agent_trace_report_shows_what_the_command_printed():
+    from abstractruntime.rendering import render_agent_trace_markdown
+
+    failed, ok = _real_results()
+    report = render_agent_trace_markdown({"sub_run_id": "sub-1", "workflow_id": "wf-1", "node_traces": {"act": {
+        "node_id": "act", "updated_at": "2026-01-01T00:00:01Z", "steps": [{
+            "ts": "2026-01-01T00:00:01Z", "node_id": "act", "status": "completed",
+            "effect": {"type": "tool_calls", "result_key": "_temp.tools", "payload": {"tool_calls": [
+                {"name": "shell_exec", "arguments": {"command": "build"}, "call_id": "c1"},
+                {"name": "shell_exec", "arguments": {"command": "print"}, "call_id": "c2"}]}},
+            "result": {"mode": "executed", "results": [failed, ok]},
+        }]}}})
+
+    assert "- **success**: false" in report and "- **error**: Command failed (exit code 3)" in report
+    assert failed["output"]["rendered"].strip() in report and ok["output"]["rendered"].strip() in report
+    assert '"rendered"' not in report
 
 
 # ---------------------------------------------------------------------------

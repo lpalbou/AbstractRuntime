@@ -555,6 +555,7 @@ Invariants the design rests on:
 
 AbstractRuntime includes a compiler and a portable bundle format:
 - VisualFlow compiler: `src/abstractruntime/visualflow_compiler/*` (VisualFlow JSON -> `WorkflowSpec`)
+- One compiled workflow serves every run of it, on any number of threads, and keeps nothing of a run: each run holds its own node outputs and variables (`RunData`, `visualflow_compiler/flow.py`), rebuilt from its saved state when it is loaded, and gets its own copy of the workflow's fixed values (literal lists and objects, variable defaults, configured schemas).
 - Reroute (relay) nodes are lowered first and disappear: each chain `source -> reroute (-> reroute) -> target` becomes `source -> target` (`visualflow_compiler/visual/reroute_lowering.py`), so the editor's dots are visual only. Data wires only; an execution wire through a reroute, two inputs into one, or a cycle of reroutes is refused when the flow compiles. A flow with a connected reroute needs this runtime: older ones refuse the unknown node type.
 - Multi-entry VisualFlow authoring routes are lowered into internal `join_exec` and `path_mux` nodes when a target has multiple incoming `exec-in` edges plus per-route input overrides. This keeps authoring JSON clean while making runtime behavior explicit and restart-safe. See `workflow-bundles.md` for the concrete metadata shape.
 - VisualFlow document nodes include `read_pdf`, `write_pdf`, and `write_docx`.

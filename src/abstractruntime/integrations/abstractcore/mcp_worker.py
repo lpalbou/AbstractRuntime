@@ -240,6 +240,28 @@ def _format_tool_result_text(value: Any) -> str:
         return str(value)
 
 
+def _format_failed_tool_result_text(result: Dict[str, Any]) -> str:
+    """The text of a failed call: what the tool itself says about the failure.
+
+    A tool that fails with a structured output says more than its `error` sentence: a failed
+    command's result holds what the command printed. When that output has `rendered` (the text a
+    model reads: `execute_command`, `shell_exec`, `fetch_url`), the text is `rendered`, the text an
+    agent reads when the tool runs in its own process, after the error sentence when `rendered`
+    does not contain it (a timed-out command, a refused URL). Any other structured output follows
+    the error line as JSON. A failure without output is its error.
+    """
+    err = str(result.get("error") or "Tool execution failed").strip()
+    output = result.get("output")
+    if isinstance(output, dict):
+        rendered = output.get("rendered")
+        if isinstance(rendered, str) and rendered.strip():
+            text = rendered.strip()
+            return text if err in text else f"{err}\n{text}"
+    if isinstance(output, (dict, list)) and output:
+        return f"{err}\n{_format_tool_result_text(output)}"
+    return err
+
+
 @dataclass(frozen=True)
 class McpWorkerState:
     tools: List[Dict[str, Any]]
@@ -344,10 +366,9 @@ def handle_mcp_request(*, req: Dict[str, Any], state: McpWorkerState) -> Optiona
                 result={"content": [{"type": "text", "text": text}], "isError": False},
             )
 
-        err = str(first.get("error") or "Tool execution failed").strip()
         return _jsonrpc_result(
             req_id,
-            result={"content": [{"type": "text", "text": err}], "isError": True},
+            result={"content": [{"type": "text", "text": _format_failed_tool_result_text(first)}], "isError": True},
         )
 
     return _jsonrpc_error(req_id, code=-32601, message=f"Method not found: {method}")

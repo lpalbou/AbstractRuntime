@@ -1389,7 +1389,14 @@ def data_format_tool_results(inputs: Dict[str, Any]) -> str:
         status = "SUCCESS" if success is True else "FAILURE" if success is False else "DONE"
 
         if success is False and error:
-            obs = error
+            # A failed call that has its own text (a command: what it printed and the failure
+            # line) shows that text, after the error sentence when the text does not contain it.
+            failed_text = out_obj.get("rendered")
+            if isinstance(failed_text, str) and failed_text.strip():
+                failed_text = failed_text.strip()
+                obs = failed_text if error in failed_text else f"{error}\n{failed_text}"
+            else:
+                obs = error
         else:
             if isinstance(output, dict):
                 rendered = output.get("rendered")

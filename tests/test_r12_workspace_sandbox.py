@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import time
@@ -254,8 +255,11 @@ def test_e2e_shell_session_through_the_runtime(t):
     run = RunState.new(workflow_id="wf", entry_node="n", session_id="s", vars=_vars(t))
     try:
         res = _result(handler(run, _effect("shell_exec", {"command": f"cd {t}/refused; cat secret.txt; cat {t}/home/parent/child/ok.txt"}), None))
-        text = str(res.get("output"))
+        out = res.get("output")
+        assert isinstance(out, dict), out  # AbstractCore 2.41.0: a structured result
+        text = out["rendered"]  # the text a model reads
         assert MARK not in text and CHILD in text and f"Sandbox: {HOST_LABEL}" in text
+        assert MARK not in json.dumps(out)  # nor anywhere else in the result
     finally:
         from abstractcore.tools.shell_session import get_shell_session_registry
 

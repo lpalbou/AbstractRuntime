@@ -304,6 +304,15 @@ VisualFlow compiler helpers are available from `abstractruntime.visualflow_compi
 - `visual_to_flow(...)` lowers VisualFlow into the internal Flow IR.
 - `compile_visualflow(...)` and `compile_visualflow_tree(...)` compile VisualFlow JSON into executable `WorkflowSpec` objects.
 
+A compiled workflow is one object for every run of it, and a host may tick several of its runs at the same moment
+on different threads. It holds nothing of a run: a run's node outputs and variables live with the run
+(`flow.run_data(run)`, a `RunData` with `node_outputs` and `run_vars`), are handed to each node function as an
+argument, and are rebuilt from the run's saved state when the run is loaded again. A fixed value of the workflow
+(a Literal JSON or Literal Array value, a variable's default, a configured schema) reaches a run as its own copy.
+For code that reaches into the compiler (0.22.1): the node functions of a visual flow (`flow.nodes[id].handler`)
+are called `(input_data, run_data)`; `flow.resolves_data_edges` says whether a flow is a visual one;
+`flow._node_outputs`, `flow._run_vars` and `flow._active_run_id` no longer exist.
+
 VisualFlow authoring note (media and document nodes):
 - Runtime recognizes first-class VisualFlow media nodes such as `generate_image`, `edit_image`, `image_to_image`, `upscale_image`, `image_upscale`, `generate_video`, `text_to_video`, `image_to_video`, `generate_voice`, `generate_music`, `decide`, `transcribe_audio`, and `listen_voice`.
 - Generated-media and transcription nodes lower to a durable `EffectType.LLM_CALL` with an `output` selector (for example `{"modality":"music","task":"music_generation"}`), while `listen_voice` lowers to `WAIT_EVENT`. The `decide` node asks ONE question about a state (inputs `state`, `question`, `question_type` = `choice` | `noul` | `score`, `options` for a choice, `levels` for a score, `provider`, `model`, `truncate`) and fills the typed output pins of that type (`answer` plus `choice`/`confidence`/`probabilities`, `noul`/`verdict`, or `score`/`level`/`confidence`/`probabilities`, with `model` and `success`); a wired `questions` object (several System One questions) replaces the single question and fills `answers`. It lowers to the same `LLM_CALL` with `{"modality":"decision","questions":{...}}` and the state as the prompt; see [decisions](integrations/abstractcore.md#decisions). Hosts should persist the authoring node type rather than pre-lowering to `llm_call`.
@@ -466,7 +475,7 @@ Implementation: `src/abstractruntime/replay/` (ADR 0010). Guide: [replay.md](rep
 
 ### AbstractCore (LLM + tools)
 
-Requires: `pip install abstractruntime` (AbstractCore 2.35.2 or newer is part of the base install).
+Requires: `pip install abstractruntime` (AbstractCore 2.41.0 or newer is part of the base install).
 
 Implementation: `src/abstractruntime/integrations/abstractcore/*`.
 

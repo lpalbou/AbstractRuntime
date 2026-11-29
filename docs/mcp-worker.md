@@ -43,6 +43,23 @@ Optional origin allowlist (when clients send an `Origin` header):
 abstractruntime-mcp-worker --transport http --toolsets files --http-allow-origin http://localhost:3000
 ```
 
+## Tool results
+
+`tools/call` answers with one text item and `isError`:
+
+- A call that succeeds: `isError: false`. The text is the tool's output: as it is when the tool returns text, as
+  JSON when it returns an object or a list.
+- A call that fails: `isError: true`. The text is what the tool itself says about the failure. When the tool's
+  result has a `rendered` text (a command run by `execute_command` or `shell_exec` that exits with a non-zero
+  code, fails in a pipeline or times out; a refused `fetch_url`), it is that text: for a command, the exit code,
+  what it printed and the failure line, the text an agent reads when the tool runs in its own process. When that
+  text does not contain the error sentence (a timed-out command), the error sentence comes first, on its own
+  line. A tool that fails with a structured output and no `rendered` text sends the error sentence, then that
+  output as JSON on the next line. A failure with nothing else is its error sentence.
+
+`McpToolExecutor` (the Runtime's client of such a worker) records a failed call as a failed tool result with no
+`output`; its `error` is that text.
+
 ## Security notes
 
 - Exposing `system` tools can execute commands; treat the worker as privileged.

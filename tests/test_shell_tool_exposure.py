@@ -3,13 +3,20 @@
 Pins the safety posture: run-id namespace stamping (trust boundary), approval gating,
 terminal-seam teardown (completed AND cancelled), opt-in absence from default toolsets,
 honest schema wording, and the new-session (non-durability) notice.
+
+Since AbstractCore 2.41.0 `shell_exec` and `shell_write_stdin` return a dict (both: `success`,
+`error`, `session_id`, `exit_code`, `session_ended`, `rendered`; `shell_exec` also `command`,
+`pipefail`, `timed_out`, `not_run`): for `shell_exec` a non-zero exit or a timeout is a FAILED
+tool result whose `output` keeps that dict and whose `error` is AbstractCore's sentence. The
+tests read the fields; `rendered` is the text a model reads.
 """
 
 from __future__ import annotations
 
-import os
+import json
+import shutil
 import sys
-from typing import Any, Dict, List
+from typing import Any, Dict
 
 import pytest
 
@@ -18,12 +25,15 @@ from abstractruntime.core.models import RunState
 from abstractruntime.core.runtime import Runtime
 from abstractruntime.integrations.abstractcore.effect_handlers import make_tool_calls_handler
 from abstractruntime.integrations.abstractcore.factory import register_shell_session_teardown
+from abstractruntime.integrations.abstractcore.mcp_worker import McpWorkerState, handle_mcp_request
 from abstractruntime.integrations.abstractcore.tool_executor import (
     _DEFAULT_REQUIRE_APPROVAL,
     ApprovalToolExecutor,
     MappingToolExecutor,
     ToolApprovalPolicy,
 )
+
+from abstractruntime.storage.artifacts import InMemoryArtifactStore
 
 from abstractcore.tools.shell_session import get_shell_session_registry, namespaced_session_id
 from abstractcore.tools.shell_tools import SHELL_TOOLS, shell_close, shell_exec, shell_write_stdin
@@ -61,6 +71,13 @@ def _run_effect(handler, run: RunState, effect: Effect) -> Dict[str, Any]:
     return outcome.result["results"][0]
 
 
+def _lines(result: Dict[str, Any]) -> list:
+    """The lines of the text a model reads for a tool result (`output.rendered`)."""
+    rendered = result["output"]["rendered"]
+    assert isinstance(rendered, str)
+    return rendered.splitlines()
+
+
 # ---------------------------------------------------------------------------
 # State persistence + namespace stamping
 # ---------------------------------------------------------------------------
@@ -70,13 +87,20 @@ def test_cwd_and_env_persist_across_calls_within_run(tmp_path):
     run = RunState.new(workflow_id="wf", entry_node="n", session_id="s1", vars={})
 
     r1 = _run_effect(handler, run, _shell_effect(f"cd '{tmp_path}' && export MARKER=xyz42 && echo ready"))
-    assert r1["success"] is True
-    assert "new shell session" in str(r1["output"])  # first call announces the fresh session
+    assert r1["success"] is True and r1["error"] is None
+    out1 = r1["output"]
+    assert out1["success"] is True and out1["error"] is None
+    assert out1["exit_code"] == 0 and out1["return_code"] == 0
+    assert out1["session_id"] == "main" and out1["timed_out"] is False and out1["session_ended"] is False
+    lines1 = _lines(r1)
+    assert lines1[0].startswith("[new shell session 'main' started")  # first call announces the fresh session
+    assert "exit_code: 0" in lines1 and "ready" in lines1
 
     r2 = _run_effect(handler, run, _shell_effect("pwd && echo $MARKER", call_id="c2"))
-    out2 = str(r2["output"])
-    assert str(tmp_path) in out2 and "xyz42" in out2
-    assert "new shell session" not in out2  # same session, no re-open notice
+    assert r2["success"] is True and r2["output"]["exit_code"] == 0
+    lines2 = _lines(r2)
+    assert str(tmp_path) in lines2 and "xyz42" in lines2
+    assert not any("new shell session" in line for line in lines2)  # same session, no re-open notice
 
     # The session is registered under THIS run's namespace.
     assert get_shell_session_registry().get(namespaced_session_id(run.run_id, "main")) is not None
@@ -105,7 +129,111 @@ def test_two_runs_get_isolated_sessions():
     ra = _run_effect(handler, run_a, _shell_effect("echo $WHO", call_id="c2"))
     rb = _run_effect(handler, run_b, _shell_effect("echo $WHO", call_id="c2"))
 
-    assert "alpha" in str(ra["output"]) and "beta" in str(rb["output"])
+    assert "alpha" in _lines(ra) and "beta" not in _lines(ra)
+    assert "beta" in _lines(rb) and "alpha" not in _lines(rb)
+
+
+# ---------------------------------------------------------------------------
+# Structured results (AbstractCore 2.41.0): what the ledger keeps, what a model reads
+# ---------------------------------------------------------------------------
+
+def test_a_failing_command_is_a_failed_tool_result_that_keeps_its_output():
+    handler = _handler()
+    run = RunState.new(workflow_id="wf", entry_node="n", session_id="s1", vars={})
+
+    r = _run_effect(handler, run, _shell_effect("echo building; echo 'error[E0425]: not found' >&2; (exit 7)"))
+
+    assert r["success"] is False and r["name"] == "shell_exec"
+    assert r["error"] == "Command failed (exit code 7)"
+    out = r["output"]  # the tool's dict, kept whole: an object in the ledger, never a string of one
+    assert isinstance(out, dict)
+    assert out["success"] is False and out["error"] == r["error"]
+    assert out["exit_code"] == 7 and out["return_code"] == 7
+    assert out["timed_out"] is False and out["session_ended"] is False and out["not_run"] is False
+    assert out["command"] == "echo building; echo 'error[E0425]: not found' >&2; (exit 7)"
+    lines = _lines(r)
+    # What the model reads: the exit code, what the command printed on both streams, the failure.
+    assert "exit_code: 7" in lines and "building" in lines and "error[E0425]: not found" in lines
+    assert lines[-1].endswith("Command failed (exit code 7)")
+    assert json.loads(json.dumps(r)) == r  # JSON-safe as stored (run vars, ledger)
+
+    # The session outlives a failed command.
+    again = _run_effect(handler, run, _shell_effect("echo still-here", call_id="c2"))
+    assert again["success"] is True and "still-here" in _lines(again)
+    assert not any("new shell session" in line for line in _lines(again))
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="the session shell is bash when there is one; pipefail is asserted on it")
+def test_a_failing_stage_of_a_pipeline_fails_the_tool_result():
+    handler = _handler()
+    run = RunState.new(workflow_id="wf", entry_node="n", session_id="s1", vars={})
+
+    r = _run_effect(handler, run, _shell_effect("(echo 'error: boom'; exit 3) | grep -E '^error' | cat"))
+
+    out = r["output"]
+    assert out["pipefail"] is True
+    assert r["success"] is False and out["exit_code"] == 3 and r["error"] == "Command failed (exit code 3)"
+    assert "error: boom" in _lines(r)
+
+
+def test_a_timed_out_command_is_a_failed_tool_result_and_the_session_survives():
+    handler = _handler()
+    run = RunState.new(workflow_id="wf", entry_node="n", session_id="s1", vars={})
+
+    r = _run_effect(handler, run, _shell_effect("echo started; sleep 30", extra_args={"timeout": 1}))
+
+    assert r["success"] is False
+    assert r["error"].startswith("Command timed out after 1s")
+    out = r["output"]
+    assert out["timed_out"] is True and out["success"] is False and out["error"] == r["error"]
+    assert out["exit_code"] is None and out["return_code"] is None and out["session_ended"] is False
+    lines = _lines(r)
+    assert any(line.startswith("[timed out") for line in lines) and "started" in lines  # the output so far is kept
+
+    # The next call interrupts what is still running and runs in the SAME session.
+    nxt = _run_effect(handler, run, _shell_effect("echo after-timeout", call_id="c2"))
+    assert nxt["success"] is True and "after-timeout" in _lines(nxt)
+    assert not any("new shell session" in line for line in _lines(nxt))
+
+
+def test_a_long_failing_output_stays_inline_with_its_head_and_its_end(monkeypatch):
+    """AbstractCore bounds the text (head and latest output); the runtime's offload of large tool
+    outputs (256 KB by default) therefore never replaces `rendered` by an attachment reference."""
+    monkeypatch.delenv("ABSTRACTRUNTIME_MAX_INLINE_BYTES", raising=False)
+    store = InMemoryArtifactStore()
+    handler = make_tool_calls_handler(tools=_executor(), artifact_store=store)
+    run = RunState.new(workflow_id="wf", entry_node="n", session_id="s1", vars={})
+
+    r = _run_effect(handler, run, _shell_effect("seq 1 40000; echo THE-END; false"))
+
+    out = r["output"]
+    assert r["success"] is False and out["exit_code"] == 1
+    assert out["output_truncated"] is True
+    lines = _lines(r)
+    assert "1" in lines and "2" in lines  # the head
+    assert "40000" in lines and "THE-END" in lines  # the end, where the failure is explained
+    assert "20000" not in lines  # the middle is what was left out
+    assert lines[-1].endswith("Command failed (exit code 1)")
+    assert len(json.dumps(out, ensure_ascii=False).encode("utf-8")) < 256 * 1024  # under the inline bound
+    assert "output_offloaded_artifact_ids" not in r and store.list_all() == []
+
+
+def test_a_failed_command_reaches_an_mcp_client_with_its_output():
+    """The MCP worker sends a failed call's own text (`rendered`), not only its error sentence."""
+    state = McpWorkerState(tools=[], executor=_executor())
+    try:
+        response = handle_mcp_request(
+            req={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                 "params": {"name": "shell_exec", "arguments": {"command": "echo building; echo oops >&2; (exit 2)"}}},
+            state=state,
+        )
+    finally:
+        shell_close()
+    result = response["result"]
+    assert result["isError"] is True
+    lines = result["content"][0]["text"].splitlines()
+    assert "exit_code: 2" in lines and "building" in lines and "oops" in lines
+    assert lines[-1].endswith("Command failed (exit code 2)")
 
 
 # ---------------------------------------------------------------------------
@@ -164,7 +292,8 @@ def test_approval_resume_executes_shell_with_stamped_namespace():
     resumed = runtime.resume(workflow=workflow, run_id=run_id, wait_key=state.waiting.wait_key, payload={"approved": True}, max_steps=5)
     tool_results = resumed.vars.get("tool_results")
     results = tool_results.get("results") if isinstance(tool_results, dict) else None
-    assert results and results[0]["success"] is True and "approved-run" in str(results[0]["output"])
+    assert results and results[0]["success"] is True and results[0]["output"]["exit_code"] == 0
+    assert "approved-run" in _lines(results[0])
     # Session exists under the run's namespace while the run is alive (parked, not terminal).
     assert get_shell_session_registry().get(namespaced_session_id(run_id, "main")) is not None
 
@@ -245,7 +374,7 @@ def test_schema_wording_is_honest_and_namespace_hidden():
     d = shell_exec._tool_definition
     text = f"{d.description} {d.when_to_use or ''}".lower()
     # Round 12: the session IS sandboxed to the run's workspaces now; the schema says so.
-    assert "sandboxed to this run's workspaces" in text and "not a sandbox" not in text
+    assert "sandboxed under a workspace policy" in text and "not a sandbox" not in text
     assert "not durable" in text
     assert "persist" in text
     assert "_registry_namespace" not in d.parameters  # trust-boundary arg hidden from the model
@@ -256,22 +385,37 @@ def test_schema_wording_is_honest_and_namespace_hidden():
 
 def test_write_stdin_without_session_gives_actionable_error():
     out = shell_write_stdin(input="hello", session_id="ghost", _registry_namespace="nowhere")
-    assert "no active shell session" in out and "shell_exec" in out
+    assert out["success"] is False and out["session_id"] == "ghost"
+    assert out["error"].startswith("no active shell session 'ghost'") and "shell_exec" in out["error"]
+    assert out["rendered"] == f"Error: {out['error']}"
+
+
+def test_write_stdin_without_session_is_a_failed_tool_result():
+    r = _run_effect(_handler(), RunState.new(workflow_id="wf", entry_node="n", session_id="s1", vars={}), Effect(
+        type=EffectType.TOOL_CALLS,
+        payload={"tool_calls": [{"name": "shell_write_stdin", "arguments": {"input": "hello", "session_id": "ghost"}, "call_id": "c1"}]},
+    ))
+    assert r["success"] is False and r["error"].startswith("no active shell session 'ghost'")
+    assert r["output"]["error"] == r["error"] and r["output"]["session_id"] == "ghost"
 
 
 def test_write_stdin_feeds_interactive_process():
     ns = "test-ns-stdin"
     try:
         first = shell_exec(command="cat", timeout=2, _registry_namespace=ns)
-        assert "timed out" in first  # cat waits on the tty: honest timeout, session survives
+        # cat waits on the tty: honest timeout, session survives
+        assert first["timed_out"] is True and first["success"] is False and first["session_ended"] is False
+        assert first["exit_code"] is None and first["error"].startswith("Command timed out after 2s")
         echoed = shell_write_stdin(input="marco-polo", read_timeout=3, _registry_namespace=ns)
-        assert "marco-polo" in echoed
+        assert echoed["success"] is True and echoed["error"] is None and echoed["session_ended"] is False
+        assert echoed["exit_code"] is None  # an interactive read has no exit code
+        assert "marco-polo" in echoed["rendered"].splitlines()
     finally:
         shell_close(_registry_namespace=ns)
 
 
 def test_shell_close_reports_state():
     ns = "test-ns-close"
-    shell_exec(command="echo hi", _registry_namespace=ns)
+    assert shell_exec(command="echo hi", _registry_namespace=ns)["success"] is True
     assert "closed" in shell_close(_registry_namespace=ns)
     assert "nothing to close" in shell_close(_registry_namespace=ns)

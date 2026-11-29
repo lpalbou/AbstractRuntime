@@ -1,12 +1,12 @@
 # AbstractRuntime
 
-**Release 0.22.0:** a failure never turns an automation off: a run that cannot start or fails is recorded as a failed run and the automation tries again at its next scheduled time, and an automation whose scheduler stopped on an error comes back by itself. Only a person starts, pauses, stops or archives an automation. The workflow bundles folder is a parameter (`WorkflowBundleRegistry(bundles_dir=...)`), no longer read from environment variables.
+**Release 0.22.1:** two runs of the same workflow no longer read each other's data: a run's node outputs and variables live with the run, a workflow's fixed values (literal lists and objects, variable defaults) are copied for each run, and a node that fails records its own failure. Requires AbstractCore 2.41.0: `shell_exec` and `shell_write_stdin` return a structured result, a command that fails or times out is a failed tool result that keeps its output, and the MCP worker sends that output to its client. See [CHANGELOG.md](CHANGELOG.md).
 
 **AbstractRuntime** is a durable workflow runtime (interrupt → checkpoint → resume) with an append-only execution ledger.
 
 It is designed for long-running workflows that must survive restarts and explicitly model blocking (human input, timers, external events, subworkflows) without keeping Python stacks alive.
 
-**Version:** 0.22.0 • **Python:** 3.10+
+**Version:** 0.22.1 • **Python:** 3.10+
 
 **Status:** pre-1.0 (API may evolve). For production use, pin versions and follow `CHANGELOG.md`.
 
@@ -256,7 +256,7 @@ Remote-light runtime:
 pip install abstractruntime
 ```
 
-The base install includes AbstractCore 2.35.2 or newer (its light install:
+The base install includes AbstractCore 2.41.0 or newer (its light install:
 remote providers, tools, vision, voice, audio, music, and decision integration) and AbstractMemory 0.5.2 or
 newer, plus the
 `abstractruntime-mcp-worker` entry point. It keeps inference remote/light by

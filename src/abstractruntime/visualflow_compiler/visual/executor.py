@@ -3376,13 +3376,12 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
         def handler(input_data: Any):
             payload = _dict_input(input_data)
             prompt = str(_input_or_config(payload, config, "prompt", "text", default="") or "")
-            fmt = (
-                str(_input_or_config(payload, config, "format", "response_format", default="wav") or "wav")
-                .strip()
-                .lower()
-                or "wav"
-            )
-            output_spec: Dict[str, Any] = {"modality": "music", "task": "music_generation", "format": fmt}
+            # No format named: none is sent, and the layers below decide (MiniMax-Music3 writes
+            # WAV only, ElevenLabs Music MP3 only). The node used to send `wav` always.
+            fmt = str(_input_or_config(payload, config, "format", "response_format", default="") or "").strip().lower()
+            output_spec: Dict[str, Any] = {"modality": "music", "task": "music_generation"}
+            if fmt:
+                output_spec["format"] = fmt
 
             for key in (
                 "lyrics",
@@ -3444,9 +3443,29 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
                     "`music_backend` is not supported."
                 )
 
+            # Model-specific options (MiniMax-Music3's `allow_early_end`, `fade_out_s`,
+            # `ar_temperature` ...) go to the backend as request fields of their own: the
+            # backend reads them by name and refuses one it does not know. Nested under an
+            # `extra` key they reached it as one unknown field named `extra`. The node keeps
+            # no list of them: whatever `extra` holds is sent, and a key the node already set
+            # from its own input is not silently replaced.
             extra = _input_or_config(payload, config, "extra")
             if isinstance(extra, dict) and extra:
-                output_spec["extra"] = dict(extra)
+                for raw_key, value in extra.items():
+                    key = str(raw_key or "").strip()
+                    if not key or value is None:
+                        continue
+                    if key in {"modality", "task", "provider", "model", "backend", "music_backend"}:
+                        raise ValueError(
+                            f"generate_music `extra` cannot set {key!r}: the backend is `music_provider` and "
+                            "the model is `music_model`."
+                        )
+                    if key in output_spec and output_spec[key] != value:
+                        raise ValueError(
+                            f"generate_music sets {key!r} twice, as an input ({output_spec[key]!r}) and in "
+                            f"`extra` ({value!r}); keep one."
+                        )
+                    output_spec[key] = value
             for key in ("composition_plan", "positive_styles", "negative_styles"):
                 value = _input_or_config(payload, config, key)
                 if isinstance(value, (dict, list)) and value:

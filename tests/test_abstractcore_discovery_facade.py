@@ -924,6 +924,17 @@ def test_local_discovery_methods_shape_snapshot_responses(monkeypatch) -> None:
             self.music = _FakeMusic()
             self.vision = _FakeVision()
 
+        # AbstractCore's CapabilityRegistry contract the music discovery reads.
+        def list_backend_infos(self, capability: str | None = None) -> List[Any]:
+            from abstractcore.capabilities.registry import CapabilityBackendInfo
+
+            assert capability == "music"
+            return [CapabilityBackendInfo(capability="music", backend_id="acemusic", priority=0)]
+
+        def resolve_backend_id(self, capability: str, selector: Any) -> str:
+            assert capability == "music" and selector == "acemusic"
+            return "acemusic"
+
     monkeypatch.setattr(
         "abstractruntime.integrations.abstractcore.discovery_queries._runtime_capability_registry",
         lambda **_kwargs: _FakeRegistry(),

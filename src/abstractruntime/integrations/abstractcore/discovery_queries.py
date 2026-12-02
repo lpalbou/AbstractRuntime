@@ -217,6 +217,53 @@ def _music_model_id(value: Any) -> str:
     return ""
 
 
+def _music_selector_text(value: Any) -> str:
+    """AbstractCore's spelling rule for a backend selector (case and `_`/`-` ignored)."""
+    return str(value or "").strip().lower().replace("_", "-") if isinstance(value, str) else ""
+
+
+def _music_record_matches_selector(item: Any, selector: Any) -> bool:
+    """True when a provider/model record belongs to the backend `selector` names.
+
+    `selector` is a full backend id (`abstractmusic:minimax-music3`) or its short name
+    (`minimax-music3`); a record names its backend by `backend_id` and/or a short
+    `provider_id`. Both spellings select the same records, whichever the record carries.
+    No list of backend names is involved: the record and the selector decide.
+    """
+    wanted = _music_selector_text(selector)
+    if not wanted or not isinstance(item, dict):
+        return False
+    names = {
+        _music_selector_text(item.get(key))
+        for key in ("provider", "provider_id", "owned_by", "backend", "backend_id")
+    } - {""}
+    if wanted in names:
+        return True
+    full_ids = {name for name in names if ":" in name}
+    if ":" in wanted:
+        # A full id selects a record that carries only the short name of that id.
+        return not full_ids and wanted.rsplit(":", 1)[-1] in names
+    return any(name.rsplit(":", 1)[-1] == wanted for name in full_ids)
+
+
+def _music_registered_backends(registry: Any) -> list[Dict[str, Any]]:
+    """Every music backend the AbstractCore registry holds (no backend is instantiated).
+
+    This is what makes a backend a plugin adds visible to a host with no change here:
+    the registry is the list. Each row: `backend_id`, `name` (the short name a request may
+    use as `provider`), `priority`, and the plugin's description/hints when it gave them.
+    """
+    rows: list[Dict[str, Any]] = []
+    for info in registry.list_backend_infos("music"):
+        row = dict(info.to_dict())
+        backend_id = str(row.get("backend_id") or "").strip()
+        if not backend_id:
+            continue
+        row["name"] = backend_id.rsplit(":", 1)[-1]
+        rows.append(row)
+    return rows
+
+
 def _music_models_by_provider(models: list[Dict[str, Any]]) -> Dict[str, list[str]]:
     out: Dict[str, list[str]] = {}
     seen: Dict[str, set[str]] = {}
@@ -702,10 +749,10 @@ def _runtime_capability_owner_config(
         "ABSTRACTVISION_SDCPP_MODEL": "vision_sdcpp_model",
         "ABSTRACTVISION_SDCPP_DIFFUSION_MODEL": "vision_sdcpp_diffusion_model",
         "ABSTRACTVISION_SDCPP_BIN": "vision_sdcpp_bin",
-        "ABSTRACTMUSIC_BACKEND": "music_backend",
-        "ABSTRACTMUSIC_MODEL_ID": "music_model_id",
-        "ABSTRACTMUSIC_BASE_URL": "music_acemusic_base_url",
-        "ACEMUSIC_BASE_URL": "music_acemusic_base_url",
+        # Music: credentials only. The backend, the model and the endpoint are never read
+        # from the environment (AbstractMusic 0.2 retired those variables itself; mapping
+        # them here re-enabled them, and a stale ABSTRACTMUSIC_BACKEND now makes AbstractCore
+        # refuse every music lookup). A host passes them as arguments.
         "ABSTRACTMUSIC_API_KEY": "music_acemusic_api_key",
         "ACEMUSIC_API_KEY": "music_acemusic_api_key",
     }.items():
@@ -755,7 +802,10 @@ def _runtime_capability_registry(
     from abstractcore.capabilities import CapabilityRegistry
 
     preferred_backends: Dict[str, str] = {}
-    for capability in ("voice", "audio", "vision", "music"):
+    # No music preference from the environment: discovery lists every music backend the
+    # registry holds, and a request names its backend itself (`provider`). Voice, audio and
+    # vision still read `ABSTRACTCORE_<CAPABILITY>_BACKEND` here (same defect, not music's lane).
+    for capability in ("voice", "audio", "vision"):
         value = _env_first(f"ABSTRACTCORE_{capability.upper()}_BACKEND")
         if value:
             preferred_backends[capability] = value
@@ -1421,12 +1471,22 @@ def local_list_music_providers(
     base_url: Optional[str] = None,
     provider_api_key: Optional[str] = None,
 ) -> Dict[str, Any]:
+    """The music providers usable now, and every music backend the registry holds.
+
+    `providers` / `provider_details`: what the registry's music backend reports as usable
+    on this machine (`available_providers`). `registered_backends`: every registered
+    music backend id with its short name, whether or not it is usable -- the names a
+    request may give as `provider`. Neither comes from a list kept here.
+    """
     task_value = str(task or "").strip() or "text_to_music"
+    registered: list[Dict[str, Any]] = []
     try:
-        music = _runtime_capability_registry(
+        registry = _runtime_capability_registry(
             music_base_url=base_url,
             music_api_key=provider_api_key,
-        ).music
+        )
+        registered = _music_registered_backends(registry)
+        music = registry.music
         raw = music.available_providers(task=task_value) if hasattr(music, "available_providers") else []
     except Exception as exc:
         return _with_status(
@@ -1435,6 +1495,7 @@ def local_list_music_providers(
                 "providers": [],
                 "available_providers": [],
                 "provider_details": [],
+                "registered_backends": registered,
             },
             source="abstractmusic.local",
             available=False,
@@ -1449,6 +1510,7 @@ def local_list_music_providers(
             "providers": providers,
             "available_providers": providers,
             "provider_details": details,
+            "registered_backends": registered,
         },
         source="abstractmusic.local",
         available=bool(providers or details),
@@ -1463,24 +1525,40 @@ def local_list_music_models(
     provider_api_key: Optional[str] = None,
     provider: Optional[str] = None,
 ) -> Dict[str, Any]:
+    """The music models that can run now, optionally for one backend.
+
+    `provider` names the backend by full id (`abstractmusic:minimax-music3`) or short name
+    (`minimax-music3`). It is resolved by AbstractCore's registry against the REGISTERED
+    backends: a name that selects none is an error naming the registered backends
+    (`available: false`, `error`), never an empty list that reads as "no models".
+    `backend_id` is the backend it resolved to.
+    """
     task_value = str(task or "").strip() or "text_to_music"
     provider_value = str(provider or "").strip()
+    backend_id: Optional[str] = None
+    registered: list[Dict[str, Any]] = []
     try:
-        music = _runtime_capability_registry(
+        registry = _runtime_capability_registry(
             music_base_url=base_url,
             music_api_key=provider_api_key,
-        ).music
-        raw = music.list_models(task=task_value, provider=provider_value or None) if hasattr(music, "list_models") else []
+        )
+        registered = _music_registered_backends(registry)
+        if provider_value:
+            backend_id = registry.resolve_backend_id("music", provider_value)
+        music = registry.music
+        raw = music.list_models(task=task_value, provider=backend_id) if hasattr(music, "list_models") else []
     except Exception as exc:
         return _with_status(
             {
                 "task": task_value,
                 "provider": provider_value or None,
+                "backend_id": backend_id,
                 "models": [],
                 "providers": [],
                 "available_providers": [],
                 "models_by_provider": {},
                 "provider_models": [],
+                "registered_backends": registered,
             },
             source="abstractmusic.local",
             available=False,
@@ -1488,10 +1566,8 @@ def local_list_music_models(
         )
 
     models = [dict(item) for item in list(raw or []) if isinstance(item, dict)]
-    if provider_value:
-        models = [
-            item for item in models if _music_model_provider(item).lower() == provider_value.lower()
-        ]
+    if backend_id:
+        models = [item for item in models if _music_record_matches_selector(item, backend_id)]
     models_by_provider = _music_models_by_provider(models)
     providers = _dedupe_strings(
         [_music_model_provider(item) for item in models if _music_model_provider(item)]
@@ -1500,6 +1576,8 @@ def local_list_music_models(
         {
             "task": task_value,
             "provider": provider_value or None,
+            "backend_id": backend_id,
+            "registered_backends": registered,
             "models": models,
             "providers": providers,
             "available_providers": providers,

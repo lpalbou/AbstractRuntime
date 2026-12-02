@@ -45,6 +45,14 @@ STUB_BACKENDS: Dict[str, Dict[str, Any]] = {
 WAV = b"RIFF\x24\x00\x00\x00WAVEfmt "
 
 
+class _StubRequestRefusal(ValueError):
+    """A refusal of the request as asked, declared by the contract's attributes (no package class)."""
+
+    request_refused = True
+    named_by = "request"
+    named_by_source = "lyrics_language"
+
+
 class _StubMusicBackend:
     """One plugin's music capability; like AbstractMusic, any instance answers discovery
     for every backend of the plugin, and runs only its own models."""
@@ -83,6 +91,13 @@ class _StubMusicBackend:
         self._calls.append({"backend_id": self.backend_id, "prompt": prompt, "task": task, **kwargs})
         if prompt == "the device fails":
             raise RuntimeError("stub device failure while generating")
+        if prompt == "refuse this request":
+            raise _StubRequestRefusal("stub backend refuses lyrics_language='xx'")
+        if prompt == "refuse it underneath":
+            try:
+                raise _StubRequestRefusal("stub backend refuses lyrics_language='xx'")
+            except _StubRequestRefusal as inner:
+                raise RuntimeError("a wrapper around the refusal") from inner
         models = STUB_BACKENDS[self.backend_id]["models"]
         named = kwargs.get("model")
         if named and named not in models:
@@ -503,9 +518,9 @@ def _llm_call_attempts(rt: Any, run_id: str) -> int:
 @pytest.mark.parametrize(
     "output, client_kwargs, named_by, source",
     [
-        ({"provider": "no-such-backend"}, {}, "request", None),
-        ({"provider": "alpha", "model": "Stub/beta-full"}, {}, "request", None),
-        ({}, {"capability_defaults": {"output.music": {"provider": "a-backend-that-is-gone"}}}, "stored_route", None),
+        ({"provider": "no-such-backend"}, {}, "request", "provider"),
+        ({"provider": "alpha", "model": "Stub/beta-full"}, {}, "request", "model"),
+        ({}, {"capability_defaults": {"output.music": {"provider": "a-backend-that-is-gone"}}}, "stored_route", "output.music route"),
         ({}, {"llm_kwargs": {"music_backend": "a-backend-that-is-gone"}}, "host", "music_backend"),
     ],
     ids=["unknown-backend", "model-of-another-backend", "stale-stored-route", "stale-host-setting"],
@@ -529,6 +544,44 @@ def test_a_refusal_is_typed_and_never_retried(stub_music, output, client_kwargs,
     assert rt.run_store.load(child.run_id).error_details == details
 
 
+@pytest.mark.parametrize("prompt", ["refuse this request", "refuse it underneath"])
+def test_an_exception_declaring_request_refused_is_typed_and_never_retried(stub_music, prompt) -> None:
+    store = InMemoryArtifactStore()
+    rt, rid = _runtime(store, effect_policy=_retry_three_times())
+
+    child = get_abstractcore_run_facade(rt).generate_music(rid, prompt=prompt, output={"provider": "alpha"})
+
+    assert child.status == RunStatus.FAILED
+    details = child.error_details
+    assert details["failure_kind"] == "request_refused"
+    assert details["exception"].endswith("_StubRequestRefusal")  # the refusing link of the cause chain
+    assert (details["named_by"], details["named_by_source"]) == ("request", "lyrics_language")
+    assert details["message"] == child.error
+    assert len(stub_music) == 1 and _llm_call_attempts(rt, child.run_id) == 1
+    assert rt.run_store.load(child.run_id).error_details == details
+
+
+def test_only_a_true_request_refused_attribute_on_the_explicit_cause_chain_refuses() -> None:
+    from abstractruntime.integrations.abstractcore.capability_failures import capability_failure_details
+
+    class _Truthy(RuntimeError):
+        request_refused = "yes"  # not `True`: not the contract
+
+    instance = RuntimeError("refused by instance attribute")
+    instance.request_refused = True
+    assert capability_failure_details(instance)["failure_kind"] == "request_refused"
+    assert "named_by" not in capability_failure_details(instance)
+    assert capability_failure_details(_Truthy("x"))["failure_kind"] == "generation_failed"
+    assert capability_failure_details(ValueError("x"))["failure_kind"] == "generation_failed"
+    try:
+        try:
+            raise _StubRequestRefusal("refused")
+        except _StubRequestRefusal:
+            raise RuntimeError("raised while handling, not from it")  # implicit context only
+    except RuntimeError as exc:
+        assert capability_failure_details(exc)["failure_kind"] == "generation_failed"
+
+
 def test_a_generation_failure_is_typed_and_keeps_the_retry_policy(stub_music) -> None:
     store = InMemoryArtifactStore()
     rt, rid = _runtime(store, effect_policy=_retry_three_times())
@@ -545,7 +598,8 @@ def test_a_generation_failure_is_typed_and_keeps_the_retry_policy(stub_music) ->
 def test_the_model_call_node_types_are_the_ones_the_compiler_lowers() -> None:
     from abstractruntime.visualflow_compiler import LLM_CALL_NODE_TYPES, MODEL_CALL_NODE_TYPES
 
-    assert "generate_music" in LLM_CALL_NODE_TYPES and MODEL_CALL_NODE_TYPES == LLM_CALL_NODE_TYPES | {"agent"}
+    assert "generate_music" in LLM_CALL_NODE_TYPES
+    assert MODEL_CALL_NODE_TYPES == LLM_CALL_NODE_TYPES | {"agent", "model_residency"}
     for node_type in sorted(LLM_CALL_NODE_TYPES):
         flow = compile_visualflow(
             {

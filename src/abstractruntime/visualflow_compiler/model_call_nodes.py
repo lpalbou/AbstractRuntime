@@ -29,8 +29,9 @@ LLM_CALL_NODE_TYPES: frozenset[str] = frozenset(
     }
 )
 
-# Every node type whose execution calls a model: the `LLM_CALL` nodes, and `agent`
-# (an agent loop whose steps are `LLM_CALL` effects).
-MODEL_CALL_NODE_TYPES: frozenset[str] = LLM_CALL_NODE_TYPES | {"agent"}
+# Every node type that needs the AbstractCore effect handlers (`build_effect_handlers`): the
+# `LLM_CALL` nodes, `agent` (an agent loop whose steps are `LLM_CALL` effects) and
+# `model_residency` (a `MODEL_RESIDENCY` effect: load / unload / list a model).
+MODEL_CALL_NODE_TYPES: frozenset[str] = LLM_CALL_NODE_TYPES | {"agent", "model_residency"}
 
 __all__ = ["LLM_CALL_NODE_TYPES", "MODEL_CALL_NODE_TYPES"]

@@ -242,7 +242,7 @@ def test_a_request_abstractmusic_refuses_is_typed_and_not_retried(recorded) -> N
     details = child.error_details
     assert details["failure_kind"] == "request_refused"
     assert details["exception"] == "abstractmusic.errors.MusicRequestError"
-    assert details["named_by"] == "request" and details["message"] == child.error
+    assert details["message"] == child.error
     assert not child.error.startswith("Effect failed after")
     attempts = [
         rec for rec in recorded["rt"].ledger_store.list(child.run_id)

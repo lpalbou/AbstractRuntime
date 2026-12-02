@@ -81,6 +81,8 @@ class _StubMusicBackend:
 
     def generate(self, prompt: str, *, task: Any = None, **kwargs: Any) -> Dict[str, Any]:
         self._calls.append({"backend_id": self.backend_id, "prompt": prompt, "task": task, **kwargs})
+        if prompt == "the device fails":
+            raise RuntimeError("stub device failure while generating")
         models = STUB_BACKENDS[self.backend_id]["models"]
         named = kwargs.get("model")
         if named and named not in models:
@@ -132,13 +134,14 @@ def _client(store: InMemoryArtifactStore, **client_kwargs: Any) -> MultiLocalAbs
     )
 
 
-def _runtime(store: InMemoryArtifactStore, **client_kwargs: Any):
+def _runtime(store: InMemoryArtifactStore, *, effect_policy: Any = None, **client_kwargs: Any):
     client = _client(store, **client_kwargs)
     rt = Runtime(
         run_store=InMemoryRunStore(),
         ledger_store=InMemoryLedgerStore(),
         artifact_store=store,
         effect_handlers=build_effect_handlers(llm=client, artifact_store=store),
+        effect_policy=effect_policy,
     )
     parent = WorkflowSpec("wf_parent", "done", {"done": lambda run, ctx: StepPlan(node_id="done", complete_output={"ok": True})})
     rid = rt.start(workflow=parent, vars={})
@@ -478,3 +481,84 @@ def test_a_backend_report_carried_on_the_artifact_ref_is_kept_with_the_artifact(
     assert stored["capability_metadata"]["runtime"] == "mlx"
     assert stored["producer"]["model"] == "Stub/beta-full"
     assert stored["producer"]["runtime_model"] == "media-only"
+
+
+# --------------------------------------------------------------------------- typed failures
+
+
+def _retry_three_times() -> Any:
+    from abstractruntime.core.policy import RetryPolicy
+
+    return RetryPolicy(llm_max_attempts=3, backoff_base=0.0, backoff_max=0.0)
+
+
+def _llm_call_attempts(rt: Any, run_id: str) -> int:
+    return sum(
+        1
+        for rec in rt.ledger_store.list(run_id)
+        if (rec.get("effect") or {}).get("type") == "llm_call" and rec.get("status") == "failed"
+    )
+
+
+@pytest.mark.parametrize(
+    "output, client_kwargs, named_by, source",
+    [
+        ({"provider": "no-such-backend"}, {}, "request", None),
+        ({"provider": "alpha", "model": "Stub/beta-full"}, {}, "request", None),
+        ({}, {"capability_defaults": {"output.music": {"provider": "a-backend-that-is-gone"}}}, "stored_route", None),
+        ({}, {"llm_kwargs": {"music_backend": "a-backend-that-is-gone"}}, "host", "music_backend"),
+    ],
+    ids=["unknown-backend", "model-of-another-backend", "stale-stored-route", "stale-host-setting"],
+)
+def test_a_refusal_is_typed_and_never_retried(stub_music, output, client_kwargs, named_by, source) -> None:
+    store = InMemoryArtifactStore()
+    rt, rid = _runtime(store, effect_policy=_retry_three_times(), **client_kwargs)
+
+    child = get_abstractcore_run_facade(rt).generate_music(rid, prompt="a song", output=output)
+
+    assert child.status == RunStatus.FAILED
+    details = child.error_details
+    assert details["failure_kind"] == "request_refused"
+    assert details["message"] == child.error  # the sentence from below, unchanged
+    assert details["exception"].startswith("abstractcore.capabilities.")
+    assert details.get("named_by") == named_by
+    assert details.get("named_by_source") == source
+    assert _llm_call_attempts(rt, child.run_id) == 1
+    assert not child.error.startswith("Effect failed after")
+    # The typed fields survive a reload of the run.
+    assert rt.run_store.load(child.run_id).error_details == details
+
+
+def test_a_generation_failure_is_typed_and_keeps_the_retry_policy(stub_music) -> None:
+    store = InMemoryArtifactStore()
+    rt, rid = _runtime(store, effect_policy=_retry_three_times())
+
+    child = get_abstractcore_run_facade(rt).generate_music(rid, prompt="the device fails", output={"provider": "alpha"})
+
+    assert child.status == RunStatus.FAILED
+    assert child.error_details["failure_kind"] == "generation_failed"
+    assert child.error_details["exception"] == "builtins.RuntimeError"
+    assert "named_by" not in child.error_details
+    assert len(stub_music) == 3 and _llm_call_attempts(rt, child.run_id) == 3
+
+
+def test_the_model_call_node_types_are_the_ones_the_compiler_lowers() -> None:
+    from abstractruntime.visualflow_compiler import LLM_CALL_NODE_TYPES, MODEL_CALL_NODE_TYPES
+
+    assert "generate_music" in LLM_CALL_NODE_TYPES and MODEL_CALL_NODE_TYPES == LLM_CALL_NODE_TYPES | {"agent"}
+    for node_type in sorted(LLM_CALL_NODE_TYPES):
+        flow = compile_visualflow(
+            {
+                "id": f"vf_{node_type}",
+                "name": node_type,
+                "entryNode": "n",
+                "nodes": [{"id": "n", "type": node_type, "data": {"nodeType": node_type, "effectConfig": {"prompt": "x"}}}],
+                "edges": [],
+            }
+        )
+        run = RunState(run_id="r", workflow_id=flow.workflow_id, status=RunStatus.RUNNING, current_node="n", vars={"_temp": {}})
+        try:
+            plan = flow.nodes["n"](run, None)
+        except ValueError:
+            continue  # a node that needs more inputs than a prompt still compiled to its LLM_CALL handler
+        assert plan.effect is not None and plan.effect.type == EffectType.LLM_CALL, node_type

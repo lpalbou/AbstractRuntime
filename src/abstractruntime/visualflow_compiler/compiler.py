@@ -11,6 +11,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 from ..rendering.tool_results import tool_result_text
 from ..storage.artifacts import is_artifact_ref
 from .flow import Flow, RunData
+from .model_call_nodes import LLM_CALL_NODE_TYPES
 from .adapters.function_adapter import create_function_node_handler
 from .adapters.agent_adapter import create_agent_node_handler
 from .adapters.subflow_adapter import create_subflow_node_handler
@@ -488,21 +489,7 @@ def _create_effect_node_handler(
             input_key=input_key,
             output_key=output_key,
         )
-    elif effect_type in {
-        "llm_call",
-        "generate_image",
-        "edit_image",
-        "image_to_image",
-        "upscale_image",
-        "image_upscale",
-        "generate_video",
-        "text_to_video",
-        "image_to_video",
-        "generate_voice",
-        "generate_music",
-        "decide",
-        "transcribe_audio",
-    }:
+    elif effect_type in LLM_CALL_NODE_TYPES:
         base_handler = create_llm_call_handler(
             node_id=node_id,
             next_node=next_node,

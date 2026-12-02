@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ...core.vars import declared_max_iterations
 from ..flow import Flow, RunData
+from ..model_call_nodes import LLM_CALL_NODE_TYPES
 from ...utils.workspace_paths import (
     BUILTIN_ALLOW_KEY,
     BUILTIN_DENY_KEY,
@@ -590,19 +591,8 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
         "ask_user",
         "answer_user",
         "model_residency",
-        "llm_call",
-        "generate_image",
-        "edit_image",
-        "image_to_image",
-        "upscale_image",
-        "image_upscale",
-        "generate_video",
-        "text_to_video",
-        "image_to_video",
-        "generate_voice",
-        "generate_music",
-        "decide",
-        "transcribe_audio",
+        # The nodes lowered to LLM_CALL (one definition, shared with compiler.py and hosts).
+        *LLM_CALL_NODE_TYPES,
         "listen_voice",
         "tool_calls",
         "call_tool",

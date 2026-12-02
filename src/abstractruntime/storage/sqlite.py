@@ -89,6 +89,7 @@ def _runstate_from_dict(data: Dict[str, Any]) -> RunState:
         actor_id=data.get("actor_id"),
         session_id=data.get("session_id"),
         parent_run_id=data.get("parent_run_id"),
+        error_details=data.get("error_details") if isinstance(data.get("error_details"), dict) else None,
     )
 
 

@@ -306,10 +306,27 @@ needs no runtime release.
   result item or on an artifact ref the plugin stored itself. `producer.model` and the output item's `model`
   are the model the backend reported, never the runtime's text model (`producer.runtime_model`).
 - **Discovery**: `list_music_providers(...)` returns `registered_backends` (every registered music backend:
-  `backend_id`, `name`, `priority`) beside the usable `providers` / `provider_details`.
-  `list_music_models(provider=...)` accepts a full id or a short name, answers `backend_id`, and an unknown
-  name is `available: false` with an `error` naming the registered backends. Local discovery reads no music
-  backend, model or endpoint from the environment (credentials excepted).
+  `backend_id`, `name`, `priority`), the usable `providers`, `provider_details` (EVERY provider record of every
+  registered backend, usable or not, as the plugin gives it: `usable`, `metadata.models`,
+  `metadata.cached_models`, `metadata.reason`) and `declared_models` (one row per declared model: `backend_id`,
+  `provider_id`, `model_id`, `remote`, `downloaded` = whether its weights are on this machine, None for a remote
+  service). `list_music_models(provider=...)` lists the models that can run now, accepts a full id or a short
+  name, answers `backend_id`, and an unknown name is `available: false` with an `error` naming the registered
+  backends. Local discovery reads no music backend, model or endpoint from the environment (credentials
+  excepted).
+- **A failure says what kind it is**: a failed `LLM_CALL` with a non-text output (music, image, voice ...)
+  carries `error_details` on the effect outcome, the ledger step (`result.error_details`) and the failed run
+  (`RunState.error_details`), decided from the exception TYPES raised below
+  (`integrations/abstractcore/capability_failures.py`): `failure_kind` is `request_refused` (the request as asked
+  is refused: an unknown backend, a model another backend runs, a stored route or host setting that no longer
+  resolves, a request field the backend does not take; never retried, an HTTP host answers 4xx) or
+  `generation_failed` (the retry policy applies, 5xx). Beside it: `message` (the sentence from below,
+  unchanged, = `RunState.error`), `exception` (the qualified type that decided), `capability`, `named_by`
+  (`request`, `stored_route` or `host`, when known), `named_by_source` (the host setting, e.g. `music_backend`)
+  and `details` (AbstractCore's own).
+- **Which flow nodes call a model**: `abstractruntime.visualflow_compiler.LLM_CALL_NODE_TYPES` (the node types
+  the compiler lowers to `LLM_CALL`) and `MODEL_CALL_NODE_TYPES` (those plus `agent`). The compiler reads the
+  same set, so a host deciding whether a flow needs the AbstractCore effect handlers cannot drift from it.
 
 Generate video:
 

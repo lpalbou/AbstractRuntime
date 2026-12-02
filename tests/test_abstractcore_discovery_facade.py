@@ -908,6 +908,13 @@ def test_local_discovery_methods_shape_snapshot_responses(monkeypatch) -> None:
             _ = task
             return [{"provider": "acemusic", "tasks": ["text_to_music"]}]
 
+        def provider_details(self, *, task: str | None = None) -> List[Dict[str, Any]]:
+            _ = task
+            return [
+                {"provider": "acemusic", "tasks": ["text_to_music"], "usable": True},
+                {"provider": "suno", "tasks": ["text_to_music"], "usable": False},
+            ]
+
         def list_models(self, *, task: str | None = None, provider: str | None = None) -> List[Dict[str, Any]]:
             _ = task
             models = [
@@ -1004,7 +1011,10 @@ def test_local_discovery_methods_shape_snapshot_responses(monkeypatch) -> None:
     assert tts["models"] == ["tts-1"]
     assert stt["models"] == ["whisper-1"]
     assert music_providers["providers"] == ["acemusic"]
-    assert music_providers["provider_details"] == [{"provider": "acemusic", "tasks": ["text_to_music"]}]
+    assert music_providers["provider_details"] == [
+        {"provider": "acemusic", "tasks": ["text_to_music"], "usable": True},
+        {"provider": "suno", "tasks": ["text_to_music"], "usable": False},
+    ]
     assert music_models["providers"] == ["acemusic"]
     assert music_models["models_by_provider"] == {"acemusic": ["ace-step", "ace-pro"]}
     assert vision["providers"] == ["mflux"]

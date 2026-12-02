@@ -1905,6 +1905,7 @@ class JsonFileRunStore(RunStore):
             actor_id=data.get("actor_id"),
             session_id=data.get("session_id"),
             parent_run_id=data.get("parent_run_id"),
+            error_details=data.get("error_details") if isinstance(data.get("error_details"), dict) else None,
         )
         rid = str(getattr(run, "run_id", "") or "").strip() or rid_hint
         if rid and token[0] > 0:

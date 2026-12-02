@@ -225,6 +225,11 @@ class RunState:
     session_id: Optional[str] = None
     parent_run_id: Optional[str] = None  # For subworkflow tracking
 
+    # Typed fields of the failure that ended a FAILED run (JSON), beside the `error` sentence:
+    # the failing effect's `error_details` (e.g. a capability call's `failure_kind`,
+    # `integrations/abstractcore/capability_failures.py`). None otherwise.
+    error_details: Optional[Dict[str, Any]] = None
+
     @classmethod
     def new(
         cls,

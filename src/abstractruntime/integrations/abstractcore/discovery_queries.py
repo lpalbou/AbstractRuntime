@@ -1471,12 +1471,20 @@ def local_list_music_providers(
     base_url: Optional[str] = None,
     provider_api_key: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """The music providers usable now, and every music backend the registry holds.
+    """Every music provider the registered backends know, with the models each declares.
 
-    `providers` / `provider_details`: what the registry's music backend reports as usable
-    on this machine (`available_providers`). `registered_backends`: every registered
-    music backend id with its short name, whether or not it is usable -- the names a
-    request may give as `provider`. Neither comes from a list kept here.
+    - `providers` / `available_providers`: the provider ids usable on this machine now
+      (AbstractCore `music.available_providers`).
+    - `provider_details`: EVERY provider record, usable or not (AbstractCore
+      `music.provider_details`, which asks every registered backend group): the plugin's
+      record as given -- `usable`, `metadata.models` (every model the provider declares,
+      downloaded or not), `metadata.cached_models` (those on this machine), `metadata.reason`.
+    - `declared_models`: the same models flattened, one row each: `backend_id`,
+      `provider_id`, `model_id`, `remote`, `downloaded` (True / False for a local model
+      when the record lists `cached_models`; None for a remote service or when unknown).
+    - `registered_backends`: every registered music backend id with its short name.
+
+    None of these comes from a list kept here.
     """
     task_value = str(task or "").strip() or "text_to_music"
     registered: list[Dict[str, Any]] = []
@@ -1487,7 +1495,8 @@ def local_list_music_providers(
         )
         registered = _music_registered_backends(registry)
         music = registry.music
-        raw = music.available_providers(task=task_value) if hasattr(music, "available_providers") else []
+        usable = [dict(item) for item in list(music.available_providers(task=task_value) or []) if isinstance(item, dict)]
+        details = [dict(item) for item in list(music.provider_details(task=task_value) or []) if isinstance(item, dict)]
     except Exception as exc:
         return _with_status(
             {
@@ -1495,6 +1504,7 @@ def local_list_music_providers(
                 "providers": [],
                 "available_providers": [],
                 "provider_details": [],
+                "declared_models": [],
                 "registered_backends": registered,
             },
             source="abstractmusic.local",
@@ -1502,20 +1512,47 @@ def local_list_music_providers(
             error=str(exc),
         )
 
-    details = [dict(item) for item in list(raw or []) if isinstance(item, dict)]
-    providers = _dedupe_strings([_music_provider_id(item) for item in details if _music_provider_id(item)])
+    providers = _dedupe_strings([_music_provider_id(item) for item in usable if _music_provider_id(item)])
     return _with_status(
         {
             "task": task_value,
             "providers": providers,
             "available_providers": providers,
             "provider_details": details,
+            "declared_models": _music_declared_models(details),
             "registered_backends": registered,
         },
         source="abstractmusic.local",
         available=bool(providers or details),
         error=None,
     )
+
+
+def _music_declared_models(details: list[Dict[str, Any]]) -> list[Dict[str, Any]]:
+    """One row per model a provider record declares (`metadata.models`), with whether its
+    weights are on this machine (`metadata.cached_models`, the plugin's own judgement)."""
+    rows: list[Dict[str, Any]] = []
+    for record in details:
+        meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+        remote = record.get("remote") if isinstance(record.get("remote"), bool) else None
+        cached = meta.get("cached_models")
+        cached_set = {str(m) for m in cached} if isinstance(cached, list) else None
+        for model in list(meta.get("models") or []):
+            if not (isinstance(model, str) and model.strip()):
+                continue
+            downloaded: Optional[bool] = None
+            if remote is not True and cached_set is not None:
+                downloaded = model in cached_set
+            rows.append(
+                {
+                    "backend_id": record.get("backend_id"),
+                    "provider_id": _music_provider_id(record) or None,
+                    "model_id": model,
+                    "remote": remote,
+                    "downloaded": downloaded,
+                }
+            )
+    return rows
 
 
 def local_list_music_models(

@@ -97,16 +97,19 @@ def recorded(monkeypatch, tmp_path) -> Dict[str, Any]:
     client = MultiLocalAbstractCoreLLMClient(
         provider="mlx", model="text-model", artifact_store=store, core_config_file=str(tmp_path / "abstractcore.json")
     )
+    from abstractruntime.core.policy import RetryPolicy
+
     rt = Runtime(
         run_store=InMemoryRunStore(),
         ledger_store=InMemoryLedgerStore(),
         artifact_store=store,
         effect_handlers=build_effect_handlers(llm=client, artifact_store=store),
+        effect_policy=RetryPolicy(llm_max_attempts=3, backoff_base=0.0, backoff_max=0.0),
     )
     parent = WorkflowSpec("wf_parent", "done", {"done": lambda run, ctx: StepPlan(node_id="done", complete_output={"ok": True})})
     rid = rt.start(workflow=parent, vars={})
     rt.tick(workflow=parent, run_id=rid)
-    return {"calls": calls, "store": store, "facade": get_abstractcore_run_facade(rt), "rid": rid}
+    return {"calls": calls, "store": store, "facade": get_abstractcore_run_facade(rt), "rid": rid, "rt": rt}
 
 
 def _song(recorded: Dict[str, Any], output: Dict[str, Any]) -> Any:
@@ -121,6 +124,22 @@ def test_discovery_lists_every_backend_abstractmusic_registers(recorded) -> None
     rows = {row["backend_id"]: row["name"] for row in payload["registered_backends"]}
     assert ABSTRACTMUSIC_BACKENDS <= set(rows)
     assert rows["abstractmusic:minimax-music3"] == "minimax-music3"
+
+
+def test_discovery_lists_every_model_minimax_declares_with_whether_it_is_here(recorded) -> None:
+    payload = discovery_queries.local_list_music_providers()
+
+    assert payload["error"] is None
+    minimax = [row for row in payload["declared_models"] if row["backend_id"] == "abstractmusic:minimax-music3"]
+    assert {row["model_id"] for row in minimax} == {
+        "AbstractFramework/minimax-music3-8bit",
+        "AbstractFramework/minimax-music3-4bit",
+        "MiniMaxAI/MiniMax-Music3",
+    }
+    # Each says whether its weights are on this machine (which ones are depends on the machine).
+    assert all(isinstance(row["downloaded"], bool) for row in minimax)
+    record = next(r for r in payload["provider_details"] if r.get("backend_id") == "abstractmusic:minimax-music3")
+    assert sorted(r["model_id"] for r in minimax if r["downloaded"]) == sorted(record["metadata"]["cached_models"])
 
 
 def test_discovery_of_minimax_models_by_full_id_equals_by_short_name(recorded) -> None:
@@ -203,15 +222,6 @@ def test_an_unknown_backend_fails_the_run_naming_the_registered_ones(recorded) -
     assert recorded["calls"] == []
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "AbstractCore drops AbstractMusic's result metadata: `_MusicFacade.generate` wraps the plugin's "
-        "bytes (which carry `.metadata`) as {'data': ..., 'backend_id': ...}, and `_artifact_or_data` reads "
-        "no metadata from a bytes result or from an artifact ref. The runtime keeps whatever metadata it "
-        "receives (tests/test_music_backend_selection.py); remove this mark when AbstractCore passes it on."
-    ),
-)
 def test_the_model_minimax_ran_is_kept_with_the_stored_artifact(recorded) -> None:
     child = _song(recorded, {"provider": "minimax-music3", "lyrics": "[verse]\nla", "duration_s": 10})
 
@@ -221,3 +231,29 @@ def test_the_model_minimax_ran_is_kept_with_the_stored_artifact(recorded) -> Non
     assert stored["capability_metadata"]["model_id"] == recorded["calls"][0]["model_id"]
     assert stored["capability_metadata"]["model_id_source"]
     assert stored["capability_metadata"]["runtime"] == "recorder"
+    assert stored["producer"]["model"] == item["model"] == recorded["calls"][0]["model_id"]
+
+
+def test_a_request_abstractmusic_refuses_is_typed_and_not_retried(recorded) -> None:
+    # ACE-Step's models make at least 10 s: AbstractMusic refuses 5 s before anything runs.
+    child = _song(recorded, {"provider": "acestep", "duration_s": 5})
+
+    assert child.status == RunStatus.FAILED
+    details = child.error_details
+    assert details["failure_kind"] == "request_refused"
+    assert details["exception"] == "abstractmusic.errors.MusicRequestError"
+    assert details["named_by"] == "request" and details["message"] == child.error
+    assert not child.error.startswith("Effect failed after")
+    attempts = [
+        rec for rec in recorded["rt"].ledger_store.list(child.run_id)
+        if (rec.get("effect") or {}).get("type") == "llm_call" and rec.get("status") == "failed"
+    ]
+    assert len(attempts) == 1 and recorded["calls"] == []
+
+
+def test_a_minimax_model_sent_to_another_backend_is_a_typed_refusal(recorded) -> None:
+    child = _song(recorded, {"provider": "stable-audio-3", "model": "AbstractFramework/minimax-music3-8bit", "duration_s": 5})
+
+    assert child.status == RunStatus.FAILED
+    assert child.error_details["failure_kind"] == "request_refused"
+    assert child.error_details["named_by"] == "request"

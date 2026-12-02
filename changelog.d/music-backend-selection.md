@@ -1,3 +1,24 @@
+### Added
+
+- **A failed capability call says what kind of failure it is** (`integrations/abstractcore/capability_failures.py`,
+  `effect_handlers.py`, `core/models.py`, `core/runtime.py`, `storage/`). A failed `LLM_CALL` with a non-text
+  output carries `error_details` with `failure_kind`: `request_refused` (the layers below refused the request as
+  asked: AbstractCore's `BackendSelectorError` / `ModelSelectorError`, its `CapabilityUnavailableError` for a
+  backend or model selection, AbstractMusic's `MusicRequestError`, `CapabilityNotSupportedError`,
+  `MusicConfigError`) or `generation_failed`, with `message` (the sentence from below, unchanged), `exception`,
+  `capability`, `named_by` (`request`, `stored_route`, `host`), `named_by_source` and AbstractCore's `details`.
+  A refusal is never retried (AbstractMusic's refusals used to be retried under a retry policy); a generation
+  failure keeps the policy. The new `RunState.error_details` holds the failing effect's typed fields on a FAILED
+  run (stored by the JSON and SQLite run stores), so a host decides from them, never from the error text.
+- **`abstractruntime.visualflow_compiler.LLM_CALL_NODE_TYPES` and `MODEL_CALL_NODE_TYPES`**
+  (`visualflow_compiler/model_call_nodes.py`): the node types the compiler lowers to `LLM_CALL`, and those plus
+  `agent`. The compiler and the executor read the same set; hosts no longer keep a copy.
+- **Music provider discovery lists every model a backend declares** (`discovery_queries.py`).
+  `list_music_providers(...)` answers `provider_details` from AbstractCore's `music.provider_details` (every
+  provider of every registered backend, with `usable`, `metadata.models`, `metadata.cached_models`), where it
+  used to repeat the usable providers only, and adds `declared_models` (`backend_id`, `provider_id`, `model_id`,
+  `remote`, `downloaded`). MiniMax-Music3's 4-bit package and published weights are listed while not downloaded.
+
 ### Changed
 
 - **Music discovery lists every registered music backend and reads none from the environment**

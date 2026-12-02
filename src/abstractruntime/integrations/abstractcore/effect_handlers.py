@@ -37,6 +37,7 @@ from ...storage.artifacts import ArtifactStore, is_artifact_ref, get_artifact_id
 # this module must fail at import rather than fail runs on an unreachable endpoint at 3 a.m.
 from abstractcore.exceptions import EndpointUnreachableError
 from .llm_client import AbstractCoreLLMClient, _models_agree
+from .capability_failures import REQUEST_REFUSED, capability_failure_details
 from .structured_output import prepare_response_model as _pydantic_model_from_json_schema
 from .output_specs import (
     is_abstractcore_output_request,
@@ -2622,8 +2623,17 @@ def make_llm_call_handler(*, llm: AbstractCoreLLMClient, artifact_store: Optiona
                 # core ADR 0010: the model does not fit, even after evicting what is
                 # not locked. Retrying would only evict more: the sentence, once.
                 return EffectOutcome.failed(str(refusal.get("message") or e), retryable=False, error_details=refusal)
-            if _is_voice_refusal(e, params.get("output") if isinstance(params, dict) else None):
+            output_spec = params.get("output") if isinstance(params, dict) else None
+            if _is_voice_refusal(e, output_spec):
                 return EffectOutcome.failed(str(e), retryable=False)
+            if output_spec is not None and output_request_has_non_text_result(output_spec):
+                # A capability call (music, image, voice ...): the failure is typed from the
+                # exception types raised below (`capability_failures`). A refusal of the request
+                # as asked fails the same way every time: never retried.
+                failure = capability_failure_details(e)
+                if failure["failure_kind"] == REQUEST_REFUSED:
+                    return EffectOutcome.failed(str(e), retryable=False, error_details=failure)
+                return EffectOutcome.failed(str(e), retryable=_llm_error_is_retryable(e), error_details=failure)
             return EffectOutcome.failed(str(e), retryable=_llm_error_is_retryable(e))
 
     return _handler

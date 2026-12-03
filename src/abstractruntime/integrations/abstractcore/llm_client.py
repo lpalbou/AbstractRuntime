@@ -13808,23 +13808,49 @@ _MUSIC_METADATA_HEADER = "x-abstractcore-music-metadata"
 
 
 def _remote_music_result_identity(headers: Dict[str, str]) -> Tuple[Optional[str], Optional[str], Dict[str, Any]]:
-    """(backend_id, model, metadata) the server reported for the music it generated."""
+    """(backend_id, model, metadata) the server reported for the music it generated.
+
+    A REPORTING PROBLEM NEVER FAILS A FINISHED GENERATION (the rule AbstractCore applies on its
+    side): the audio is kept, each header is read on its own, and one that is absent or cannot be
+    read leaves its value None and says why in the returned metadata (`backend_error`,
+    `model_error`, `metadata_error`). Nothing here raises, so nothing is retried. An absent model
+    header is not a problem: the backend reported no model.
+    """
     from urllib.parse import unquote
 
     by_name = {str(k).lower(): v for k, v in dict(headers or {}).items()}
+    problems: Dict[str, str] = {}
 
-    def _text(name: str) -> Optional[str]:
+    def _read(name: str, key: str, *, required: bool) -> Optional[str]:
         value = by_name.get(name)
-        return unquote(value).strip() or None if isinstance(value, str) and value.strip() else None
+        if not isinstance(value, str) or not value.strip():
+            if required:
+                problems[key] = f"the server sent no {name} header"
+            return None
+        text = unquote(value, errors="replace").strip()
+        if "\ufffd" in text or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+            problems[key] = f"{name} is not readable (invalid percent-encoding or control characters): {value[:120]!r}"
+            return None
+        return text or None
 
+    backend = _read(_MUSIC_BACKEND_HEADER, "backend_error", required=True)
+    model = _read(_MUSIC_MODEL_HEADER, "model_error", required=False)
     metadata: Dict[str, Any] = {}
-    raw = _text(_MUSIC_METADATA_HEADER)
+    raw = _read(_MUSIC_METADATA_HEADER, "metadata_error", required=True)
     if raw is not None:
-        parsed = json.loads(raw)
-        if not isinstance(parsed, dict):
-            raise ValueError(f"{_MUSIC_METADATA_HEADER} is not a JSON object: {raw[:200]!r}")
-        metadata = parsed
-    return _text(_MUSIC_BACKEND_HEADER), _text(_MUSIC_MODEL_HEADER), metadata
+        try:
+            parsed = json.loads(raw)
+        except ValueError as exc:
+            problems["metadata_error"] = f"{_MUSIC_METADATA_HEADER} is not JSON ({exc}): {raw[:120]!r}"
+        else:
+            if isinstance(parsed, dict):
+                metadata = parsed
+            else:
+                problems["metadata_error"] = f"{_MUSIC_METADATA_HEADER} is not a JSON object: {raw[:120]!r}"
+    if "metadata_error" in problems and raw is None and _MUSIC_METADATA_HEADER not in by_name:
+        problems["metadata_error"] += " (the server leaves it out when the report is over 4 KiB)"
+    metadata.update(problems)
+    return backend, model, metadata
 
 
 class RemoteAbstractCoreLLMClient:

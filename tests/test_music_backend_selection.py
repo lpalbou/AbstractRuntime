@@ -646,8 +646,9 @@ def test_a_stored_route_model_the_selected_backend_does_not_declare_is_not_hande
 class _MusicServer:
     """A stub sender answering like AbstractCore's `/v1/audio/music` (no socket)."""
 
-    def __init__(self, status: int = 200, error: Dict[str, Any] | None = None) -> None:
+    def __init__(self, status: int = 200, error: Dict[str, Any] | None = None, **header_overrides: Any) -> None:
         self.status, self.error, self.calls = status, error, 0
+        self.header_overrides = header_overrides  # header name -> value, or None to leave it out
 
     def post_bytes(self, url, *, headers, json, timeout):
         import httpx
@@ -656,18 +657,21 @@ class _MusicServer:
         if self.status != 200:
             response = httpx.Response(self.status, request=httpx.Request("POST", url), json={"error": self.error or {}})
             response.raise_for_status()
-        return HttpBinaryResponse(
-            content=WAV,
-            headers={
-                "content-type": "audio/wav",
-                "x-abstractcore-music-backend": "abstractmusic:minimax-music3",
-                "x-abstractcore-music-model": "AbstractFramework/minimax-music3-8bit",
-                "x-abstractcore-music-metadata": (
-                    '{"backend":"abstractmusic:minimax-music3","model_id":"AbstractFramework/minimax-music3-8bit",'
-                    '"model_id_source":"default","runtime":"mlx","caption":"caf%C3%A9"}'
-                ),
-            },
-        )
+        headers = {
+            "content-type": "audio/wav",
+            "x-abstractcore-music-backend": "abstractmusic:minimax-music3",
+            "x-abstractcore-music-model": "AbstractFramework/minimax-music3-8bit",
+            "x-abstractcore-music-metadata": (
+                '{"backend":"abstractmusic:minimax-music3","model_id":"AbstractFramework/minimax-music3-8bit",'
+                '"model_id_source":"default","runtime":"mlx","caption":"caf%C3%A9"}'
+            ),
+        }
+        for name, value in self.header_overrides.items():
+            if value is None:
+                headers.pop(name, None)
+            else:
+                headers[name] = value
+        return HttpBinaryResponse(content=WAV, headers=headers)
 
 
 def _remote_runtime(server: _MusicServer):
@@ -736,3 +740,49 @@ def test_a_remote_server_error_without_the_refusal_flag_keeps_the_retry_policy()
 
     assert child.status == RunStatus.FAILED
     assert child.error_details["failure_kind"] == "generation_failed" and server.calls == 3
+
+
+@pytest.mark.parametrize(
+    "overrides, backend, model, problem_key",
+    [
+        # A proxy truncated the metadata header.
+        ({"x-abstractcore-music-metadata": '{"backend":"abstractmusic:minimax-mus'}, "abstractmusic:minimax-music3",
+         "AbstractFramework/minimax-music3-8bit", "metadata_error"),
+        ({"x-abstractcore-music-metadata": '["not", "an", "object"]'}, "abstractmusic:minimax-music3",
+         "AbstractFramework/minimax-music3-8bit", "metadata_error"),
+        ({"x-abstractcore-music-metadata": None}, "abstractmusic:minimax-music3",
+         "AbstractFramework/minimax-music3-8bit", "metadata_error"),
+        ({"x-abstractcore-music-backend": "abstractmusic%FF%FEminimax"}, None,
+         "AbstractFramework/minimax-music3-8bit", "backend_error"),
+        ({"x-abstractcore-music-backend": None}, None, "AbstractFramework/minimax-music3-8bit", "backend_error"),
+        # The model header cannot be read: the backend's own report (`model_id` in the metadata) still names it.
+        ({"x-abstractcore-music-model": "AbstractFramework/minimax%0Amusic3"}, "abstractmusic:minimax-music3",
+         "AbstractFramework/minimax-music3-8bit", "model_error"),
+        ({"x-abstractcore-music-model": "AbstractFramework/minimax%0Amusic3",
+          "x-abstractcore-music-metadata": '{"runtime":"mlx"}'}, "abstractmusic:minimax-music3", None, "model_error"),
+    ],
+    ids=["metadata-truncated", "metadata-not-an-object", "metadata-absent", "backend-unreadable", "backend-absent",
+         "model-unreadable", "model-unreadable-no-report"],
+)
+def test_a_reporting_problem_never_fails_a_finished_remote_generation(overrides, backend, model, problem_key) -> None:
+    server = _MusicServer(**overrides)
+    rt, rid, store = _remote_runtime(server)
+
+    item = _music_item(get_abstractcore_run_facade(rt).generate_music(rid, prompt="a song", output={"provider": "minimax-music3"}))
+
+    assert server.calls == 1  # completed on the first post: nothing retried
+    assert store.load(item["artifact_id"]).content == WAV
+    assert item.get("backend_id") == backend and item.get("model") == model
+    assert isinstance(item["metadata"][problem_key], str) and item["metadata"][problem_key]
+    assert {"backend_error", "model_error", "metadata_error"} & set(item["metadata"]) == {problem_key}
+
+
+def test_an_absent_model_header_means_the_backend_reported_no_model() -> None:
+    rt, rid, _store = _remote_runtime(
+        _MusicServer(**{"x-abstractcore-music-model": None, "x-abstractcore-music-metadata": '{"runtime":"mlx"}'})
+    )
+
+    item = _music_item(get_abstractcore_run_facade(rt).generate_music(rid, prompt="a song", output={"provider": "minimax-music3"}))
+
+    assert item.get("model") is None and item["backend_id"] == "abstractmusic:minimax-music3"
+    assert not {"backend_error", "model_error", "metadata_error"} & set(item["metadata"])

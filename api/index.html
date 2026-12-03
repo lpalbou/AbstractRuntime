@@ -1840,7 +1840,7 @@
 <li><code>WorkflowSpec</code>: in-memory workflow graph (<code>workflow_id</code>, <code>entry_node</code>, <code>nodes</code>).</li>
 <li><code>StepPlan</code>: node return value (what happens next): <code>effect</code>, <code>next_node</code>, or <code>complete_output</code>.</li>
 <li><code>Effect</code> / <code>EffectType</code>: durable side-effect request protocol (the runtime mediates execution).</li>
-<li><code>RunState</code> / <code>RunStatus</code>: durable checkpoint for a run, persisted by a <code>RunStore</code>.</li>
+<li><code>RunState</code> / <code>RunStatus</code>: durable checkpoint for a run, persisted by a <code>RunStore</code>. A FAILED run carries <code>error</code> (the sentence) and, when the failing effect gave them, <code>error_details</code> (its typed fields, JSON; for a capability call <code>failure_kind</code> = <code>request_refused</code> | <code>generation_failed</code>, see <a href="../integrations/abstractcore/#music-backends-and-models">AbstractCore integration</a>).</li>
 <li><code>WaitState</code> / <code>WaitReason</code>: durable pause metadata for <code>WAIT_*</code> / <code>ASK_USER</code> / passthrough tool waits.</li>
 </ul>
 <p>Durability invariant: <code>RunState.vars</code> must remain JSON-serializable (<code>src/abstractruntime/core/models.py</code>). For large payloads use artifacts/offloading (<code>src/abstractruntime/storage/artifacts.py</code>, <code>src/abstractruntime/storage/offloading.py</code>).</p>

@@ -481,6 +481,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#music-backends-and-models" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Music backends and models
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#decisions" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1609,6 +1620,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#music-backends-and-models" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Music backends and models
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#decisions" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2135,12 +2157,70 @@ hello
 <div class="highlight"><pre><span></span><code><span class="n">Effect</span><span class="p">(</span>
     <span class="nb">type</span><span class="o">=</span><span class="n">EffectType</span><span class="o">.</span><span class="n">LLM_CALL</span><span class="p">,</span>
     <span class="n">payload</span><span class="o">=</span><span class="p">{</span>
-        <span class="s2">"text"</span><span class="p">:</span> <span class="s2">"Warm lo-fi piano with brushed drums."</span><span class="p">,</span>
-        <span class="s2">"output"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"modality"</span><span class="p">:</span> <span class="s2">"music"</span><span class="p">,</span> <span class="s2">"provider"</span><span class="p">:</span> <span class="s2">"acemusic"</span><span class="p">,</span> <span class="s2">"model"</span><span class="p">:</span> <span class="s2">"ace-step"</span><span class="p">,</span> <span class="s2">"format"</span><span class="p">:</span> <span class="s2">"wav"</span><span class="p">},</span>
+        <span class="s2">"text"</span><span class="p">:</span> <span class="s2">"An upbeat pop song with a bright synth hook."</span><span class="p">,</span>
+        <span class="s2">"output"</span><span class="p">:</span> <span class="p">{</span>
+            <span class="s2">"modality"</span><span class="p">:</span> <span class="s2">"music"</span><span class="p">,</span>
+            <span class="s2">"provider"</span><span class="p">:</span> <span class="s2">"minimax-music3"</span><span class="p">,</span>  <span class="c1"># or "abstractmusic:minimax-music3"; omit for the default</span>
+            <span class="s2">"lyrics"</span><span class="p">:</span> <span class="s2">"[verse]</span><span class="se">\n</span><span class="s2">City lights are calling</span><span class="se">\n</span><span class="s2">[chorus]</span><span class="se">\n</span><span class="s2">We run into the night"</span><span class="p">,</span>
+            <span class="s2">"duration_s"</span><span class="p">:</span> <span class="mi">10</span><span class="p">,</span>
+            <span class="s2">"seed"</span><span class="p">:</span> <span class="mi">7</span><span class="p">,</span>
+        <span class="p">},</span>
     <span class="p">},</span>
     <span class="n">result_key</span><span class="o">=</span><span class="s2">"music_result"</span><span class="p">,</span>
 <span class="p">)</span>
 </code></pre></div>
+<h3 id="music-backends-and-models">Music backends and models<a class="headerlink" href="#music-backends-and-models" title="Permanent link">&para;</a></h3>
+<p>The runtime keeps no list of music backends or models: they are the ones AbstractCore's capability
+registry holds. A plugin registers its backends and declares their models (<code>declare_models</code>); AbstractMusic
+registers <code>abstractmusic:acestep</code>, <code>abstractmusic:minimax-music3</code>, <code>abstractmusic:stable-audio-3</code>,
+<code>abstractmusic:stable-audio</code>, <code>abstractmusic:diffusers</code>, <code>abstractmusic:elevenlabs-music</code> and
+<code>abstractmusic:acemusic</code>. A plugin that registers another backend needs no runtime release.</p>
+<ul>
+<li><strong>Naming the backend and the model</strong>: <code>output.provider</code> names the backend, by full id
+  (<code>abstractmusic:minimax-music3</code>) or short name (<code>minimax-music3</code>); <code>output.model</code> names the model. The
+  VisualFlow <code>generate_music</code> node takes them as <code>music_provider</code> / <code>music_model</code>; the run facade's
+  <code>generate_music(output=...)</code>, an <code>LLM_CALL</code> effect and a remote runtime as <code>provider</code> / <code>model</code>. The runtime
+  sends both as named; AbstractCore decides (<code>CapabilityRegistry.select</code>): the request's backend, else the
+  backend that declares the request's model, else the host's setting (<code>music_backend</code>, <code>music_model_id</code>), else
+  the stored <code>output.music</code> route, else the highest-priority backend. A model from a lower level that the
+  selected backend does not run is not handed to it.</li>
+<li><strong>No substitution</strong>: a backend name that selects no registered backend, a model the named backend does not
+  run, and a host setting or stored route that no longer resolves fail the run with an error naming the value
+  and the registered backends.</li>
+<li><strong>Request fields pass through unchanged</strong>: <code>lyrics</code>, <code>duration_s</code>, <code>seed</code> and a backend's own options
+  (MiniMax-Music3's <code>allow_early_end</code>, <code>fade_out_s</code>, <code>ar_temperature</code>, <code>memory_mode</code> ...). On the
+  <code>generate_music</code> node, a backend's own options go in its <code>extra</code> object and each key is sent as a field of its
+  own; a key that would select the backend or model, or set a field the node already set differently, is
+  refused. The node and a remote runtime send no <code>format</code> unless one is named.</li>
+<li><strong>What ran is stored with the artifact</strong>: the output item's <code>backend_id</code> is the backend AbstractCore
+  selected and <code>model</code> the model the backend reported; the model it was handed, if any, is
+  <code>metadata.requested_model</code>. The artifact's <code>capability_metadata</code> keeps the backend's report (<code>model_id</code>,
+  <code>model_id_source</code>, <code>runtime</code>, settings ...); <code>producer.model</code> is the reported model, the runtime's own text
+  model is <code>producer.runtime_model</code>. A remote runtime reads the same from the server's
+  <code>X-AbstractCore-Music-Backend</code>, <code>X-AbstractCore-Music-Model</code> and <code>X-AbstractCore-Music-Metadata</code> headers.</li>
+<li><strong>Discovery</strong>: <code>list_music_providers(...)</code> returns <code>registered_backends</code> (<code>backend_id</code>, <code>name</code>, <code>priority</code>
+  of every registered music backend), the usable <code>providers</code>, <code>provider_details</code> (every provider record of
+  every registered backend, usable or not: <code>usable</code>, <code>metadata.models</code>, <code>metadata.cached_models</code>,
+  <code>metadata.reason</code>) and <code>declared_models</code> (one row per declared model: <code>backend_id</code>, <code>provider_id</code>,
+  <code>model_id</code>, <code>remote</code>, <code>downloaded</code>: whether its weights are on this machine, None for a remote service).
+  <code>list_music_models(provider=...)</code> lists the models that can run now for a backend named by full id or short
+  name and answers its <code>backend_id</code>; a name that selects nothing answers <code>available: false</code> with an <code>error</code>
+  naming the registered backends. Local discovery reads no music backend, model or endpoint from the
+  environment (credentials excepted).</li>
+<li><strong>A failure says what kind it is</strong>: a failed <code>LLM_CALL</code> with a non-text output (music, image, voice ...)
+  carries <code>error_details</code> on the effect outcome, the ledger step (<code>result.error_details</code>) and the failed run
+  (<code>RunState.error_details</code>): <code>failure_kind</code> is <code>request_refused</code> or <code>generation_failed</code>, with <code>message</code> (the
+  sentence from below, unchanged, = <code>RunState.error</code>), <code>exception</code> (the raised type), <code>capability</code>,
+  <code>named_by</code> (<code>request</code>, <code>host</code> or <code>stored_route</code>), <code>named_by_source</code> (the argument or setting, e.g.
+  <code>provider</code>, <code>music_backend</code>, <code>output.music route</code>) and <code>details</code>. A refusal is read with AbstractCore's
+  <code>refusal_attributes</code> (an exception on the explicit cause chain with <code>request_refused = True</code>; the runtime
+  names no exception class); from a remote server, it is the error body's <code>error.request_refused: true</code> (HTTP
+  400, or 409 when the host or a stored route named the refused value). A refused request is never retried and
+  an HTTP host answers it with 4xx; a generation failure keeps the retry policy (5xx).</li>
+<li><strong>Which flow nodes need the AbstractCore handlers</strong>: <code>abstractruntime.visualflow_compiler.LLM_CALL_NODE_TYPES</code>
+  (the node types the compiler lowers to <code>LLM_CALL</code>) and <code>MODEL_CALL_NODE_TYPES</code> (those plus <code>agent</code> and
+  <code>model_residency</code>). The compiler reads the same set, so a host cannot drift from it.</li>
+</ul>
 <p>Generate video:</p>
 <div class="highlight"><pre><span></span><code><span class="n">Effect</span><span class="p">(</span>
     <span class="nb">type</span><span class="o">=</span><span class="n">EffectType</span><span class="o">.</span><span class="n">LLM_CALL</span><span class="p">,</span>

@@ -6467,6 +6467,34 @@ def _generation_params_from_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def _generated_item_metadata(item: Any, artifact_ref: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """What the capability reported about the run that produced `item`.
+
+    A plugin that stored the bytes itself returns its report on the artifact ref
+    (`artifact_ref["metadata"]`); AbstractCore puts what it knows on the item
+    (`item.metadata`). Both are kept, the item's keys over the ref's, so the stored
+    artifact records the backend, the model that ran (`model_id`, `model_id_source`),
+    the runtime and the settings, whichever way they arrived.
+    """
+    out: Dict[str, Any] = {}
+    ref_meta = artifact_ref.get("metadata") if isinstance(artifact_ref, dict) else None
+    if isinstance(ref_meta, dict):
+        out.update(ref_meta)
+    item_meta = _field(item, "metadata", {}) or {}
+    if isinstance(item_meta, dict):
+        out.update(item_meta)
+    return out
+
+
+def _generated_item_model(item: Any, metadata: Dict[str, Any]) -> Optional[str]:
+    """The model that produced `item`: the item's own `model`, else the model the
+    capability reported running (`model_id`, then `model`) -- never a request echo."""
+    for value in (_field(item, "model", None), metadata.get("model_id"), metadata.get("model")):
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
 def _generated_artifact_descriptor_and_metadata(
     *,
     item: Any,
@@ -6474,12 +6502,18 @@ def _generated_artifact_descriptor_and_metadata(
     tags: Dict[str, str],
     generation_context: Optional[Dict[str, Any]],
     item_index: int,
+    item_metadata: Optional[Dict[str, Any]] = None,
+    item_model: Optional[str] = None,
 ) -> tuple[Dict[str, Any], Dict[str, Any]]:
     modality = str(_field(item, "modality", "") or "").strip().lower()
     task = str(_field(item, "task", "") or "").strip().lower()
     spec = _matching_output_spec(generation_context, modality=modality, task=task)
     semantic_kind = _generated_semantic_kind(modality=modality, task=task, content_type=content_type)
     render_kind = _artifact_render_kind(content_type)
+    if item_metadata is None:
+        item_metadata = _field(item, "metadata", {}) or {}
+    if item_model is None:
+        item_model = _generated_item_model(item, item_metadata if isinstance(item_metadata, dict) else {})
 
     prompt = str((generation_context or {}).get("prompt") or "").strip()
     provider = (
@@ -6487,12 +6521,15 @@ def _generated_artifact_descriptor_and_metadata(
         or str(spec.get("provider") or "").strip()
         or str(tags.get("provider") or "").strip()
     )
-    model = (
-        str(_field(item, "model", "") or "").strip()
-        or str(spec.get("model") or "").strip()
-        or str(tags.get("model") or "").strip()
-    )
     backend = str(_field(item, "backend_id", "") or spec.get("backend_id") or spec.get("backend") or "").strip()
+    # The runtime's own text model (`tags["model"]`; `media-only` on the capability host)
+    # did not produce what a capability backend produced: it is recorded as
+    # `runtime_model` below, never as the artifact's model.
+    model = (
+        str(item_model or "").strip()
+        or str(spec.get("model") or "").strip()
+        or ("" if backend else str(tags.get("model") or "").strip())
+    )
 
     producer: Dict[str, Any] = {
         "package": "abstractruntime.integrations.abstractcore",
@@ -6566,7 +6603,6 @@ def _generated_artifact_descriptor_and_metadata(
         "security": security,
     }
 
-    item_metadata = _field(item, "metadata", {}) or {}
     metadata = {
         "schema": "abstractruntime.generated_media_metadata.v1",
         "producer": producer,
@@ -6721,6 +6757,8 @@ def _normalize_generated_item(
         content_type=content_type,
         size_bytes=data_len,
     )
+    item_metadata = _generated_item_metadata(item, artifact_ref)
+    item_model = _generated_item_model(item, item_metadata)
 
     tags = _string_tags(default_tags)
     tags.update({"kind": "generated_media"})
@@ -6734,6 +6772,8 @@ def _normalize_generated_item(
         tags=tags,
         generation_context=generation_context,
         item_index=item_index,
+        item_metadata=item_metadata,
+        item_model=item_model,
     )
 
     if artifact_ref is None and isinstance(data, (bytes, bytearray)):
@@ -6768,9 +6808,9 @@ def _normalize_generated_item(
         "format": fmt,
         "backend_id": _field(item, "backend_id", None),
         "provider": _field(item, "provider", None),
-        "model": _field(item, "model", None),
+        "model": item_model,
         "artifact_ref": artifact_ref,
-        "metadata": _jsonable(_field(item, "metadata", {}) or {}),
+        "metadata": _jsonable(item_metadata),
     }
     if artifact_ref is not None:
         out["artifact_id"] = artifact_ref.get("artifact_id")
@@ -13712,6 +13752,107 @@ def _merge_remote_media_content(existing: Any, *, media: Optional[List[Any]]) ->
     return _remote_media_content_items(text=existing_text, media=media)
 
 
+class RemoteRequestRefused(RuntimeError):
+    """An AbstractCore server refused the request as asked: its error body carried
+    `error.request_refused: true` (HTTP 400, or 409 when the host or a stored route named the
+    refused value). Carries AbstractCore's refusal contract (`request_refused`, `named_by`,
+    `named_by_source`), so it is typed `request_refused` and never retried, whatever the status;
+    the message is the server's sentence."""
+
+    request_refused = True
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        named_by: Optional[str] = None,
+        named_by_source: Optional[str] = None,
+        status_code: Optional[int] = None,
+    ) -> None:
+        super().__init__(message)
+        self.named_by = named_by
+        self.named_by_source = named_by_source
+        self.status_code = status_code
+
+
+def _remote_request_refusal(exc: BaseException) -> Optional[RemoteRequestRefused]:
+    """The server's refusal carried by an HTTP error (`exc.response`), or None for any other failure."""
+    response = getattr(exc, "response", None)
+    json_fn = getattr(response, "json", None)
+    if not callable(json_fn):
+        return None
+    try:
+        payload = json_fn()
+    except Exception:
+        return None
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict) or error.get("request_refused") is not True:
+        return None
+    message = error.get("message")
+    named_by = error.get("named_by")
+    source = error.get("named_by_source")
+    status = getattr(response, "status_code", None)
+    return RemoteRequestRefused(
+        str(message) if isinstance(message, str) and message.strip() else str(exc),
+        named_by=named_by if isinstance(named_by, str) and named_by.strip() else None,
+        named_by_source=source if isinstance(source, str) and source.strip() else None,
+        status_code=status if isinstance(status, int) else None,
+    )
+
+
+# AbstractCore server's music result headers (`server/audio_endpoints.py`): printable ASCII,
+# anything else percent-encoded; the metadata is compact JSON, absent when over 4 KiB.
+_MUSIC_BACKEND_HEADER = "x-abstractcore-music-backend"
+_MUSIC_MODEL_HEADER = "x-abstractcore-music-model"
+_MUSIC_METADATA_HEADER = "x-abstractcore-music-metadata"
+
+
+def _remote_music_result_identity(headers: Dict[str, str]) -> Tuple[Optional[str], Optional[str], Dict[str, Any]]:
+    """(backend_id, model, metadata) the server reported for the music it generated.
+
+    A REPORTING PROBLEM NEVER FAILS A FINISHED GENERATION (the rule AbstractCore applies on its
+    side): the audio is kept, each header is read on its own, and one that is absent or cannot be
+    read leaves its value None and says why in the returned metadata (`backend_error`,
+    `model_error`, `metadata_error`). Nothing here raises, so nothing is retried. An absent model
+    header is not a problem: the backend reported no model.
+    """
+    from urllib.parse import unquote
+
+    by_name = {str(k).lower(): v for k, v in dict(headers or {}).items()}
+    problems: Dict[str, str] = {}
+
+    def _read(name: str, key: str, *, required: bool) -> Optional[str]:
+        value = by_name.get(name)
+        if not isinstance(value, str) or not value.strip():
+            if required:
+                problems[key] = f"the server sent no {name} header"
+            return None
+        text = unquote(value, errors="replace").strip()
+        if "\ufffd" in text or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+            problems[key] = f"{name} is not readable (invalid percent-encoding or control characters): {value[:120]!r}"
+            return None
+        return text or None
+
+    backend = _read(_MUSIC_BACKEND_HEADER, "backend_error", required=True)
+    model = _read(_MUSIC_MODEL_HEADER, "model_error", required=False)
+    metadata: Dict[str, Any] = {}
+    raw = _read(_MUSIC_METADATA_HEADER, "metadata_error", required=True)
+    if raw is not None:
+        try:
+            parsed = json.loads(raw)
+        except ValueError as exc:
+            problems["metadata_error"] = f"{_MUSIC_METADATA_HEADER} is not JSON ({exc}): {raw[:120]!r}"
+        else:
+            if isinstance(parsed, dict):
+                metadata = parsed
+            else:
+                problems["metadata_error"] = f"{_MUSIC_METADATA_HEADER} is not a JSON object: {raw[:120]!r}"
+    if "metadata_error" in problems and raw is None and _MUSIC_METADATA_HEADER not in by_name:
+        problems["metadata_error"] += " (the server leaves it out when the report is over 4 KiB)"
+    metadata.update(problems)
+    return backend, model, metadata
+
+
 class RemoteAbstractCoreLLMClient:
     """Remote LLM client calling an AbstractCore server endpoint."""
 
@@ -14395,6 +14536,7 @@ class RemoteAbstractCoreLLMClient:
             _dedupe_strings,
             _music_model_provider,
             _music_models_by_provider,
+            _music_record_matches_selector,
             _provider_models_from_mapping,
         )
 
@@ -14411,9 +14553,9 @@ class RemoteAbstractCoreLLMClient:
         models = [dict(item) for item in list(payload.get("models") or []) if isinstance(item, dict)]
         provider_value = str(provider or "").strip()
         if provider_value:
-            models = [
-                item for item in models if _music_model_provider(item).lower() == provider_value.lower()
-            ]
+            # The server resolved the selector (a name it does not register is its 400);
+            # a full id and a short name select the same records here.
+            models = [item for item in models if _music_record_matches_selector(item, provider_value)]
         models_by_provider = _music_models_by_provider(models)
         providers = _dedupe_strings(
             [_music_model_provider(item) for item in models if _music_model_provider(item)]
@@ -16429,7 +16571,9 @@ class RemoteAbstractCoreLLMClient:
         headers: Dict[str, str],
         params: Dict[str, Any],
     ) -> Dict[str, Any]:
-        fmt = str(spec.get("format") or spec.get("response_format") or "wav").strip().lower() or "wav"
+        # No format named: none is sent and the server's backend decides (one model writes
+        # WAV only, another MP3 only); the stored type is the one the server answers with.
+        fmt = str(spec.get("format") or spec.get("response_format") or "").strip().lower()
         legacy_backend = str(spec.get("backend") or spec.get("music_backend") or "").strip()
         if legacy_backend:
             raise ValueError(
@@ -16446,8 +16590,9 @@ class RemoteAbstractCoreLLMClient:
         body: Dict[str, Any] = {
             "prompt": str(prompt or ""),
             "task": provider_task,
-            "format": fmt,
         }
+        if fmt:
+            body["format"] = fmt
         for key, value in spec.items():
             if key in {
                 "modality",
@@ -16473,8 +16618,20 @@ class RemoteAbstractCoreLLMClient:
             body["base_url"] = base_url.strip()
 
         url = _join_core_v1_url(self._server_base_url, "/audio/music")
-        audio_bytes, resp_headers = self._post_bytes(url, headers=headers, json_body=body)
-        content_type = str(resp_headers.get("content-type") or f"audio/{fmt}").split(";", 1)[0].strip() or f"audio/{fmt}"
+        try:
+            audio_bytes, resp_headers = self._post_bytes(url, headers=headers, json_body=body)
+        except Exception as exc:
+            refusal = _remote_request_refusal(exc)
+            if refusal is not None:
+                raise refusal from exc
+            raise
+        served_backend, served_model, served_metadata = _remote_music_result_identity(resp_headers)
+        item_metadata: Dict[str, Any] = dict(served_metadata)
+        if body.get("model") is not None:
+            item_metadata.setdefault("requested_model", body.get("model"))
+        item_metadata["_provider_request"] = {"url": url, "payload": body}
+        named_type = f"audio/{fmt}" if fmt else "application/octet-stream"
+        content_type = str(resp_headers.get("content-type") or named_type).split(";", 1)[0].strip() or named_type
         media_provider = str(body.get("provider") or "abstractcore-server").strip() or "abstractcore-server"
         run_id, tags = self._trace_run_id_and_tags(
             params,
@@ -16491,10 +16648,12 @@ class RemoteAbstractCoreLLMClient:
                             "task": result_task,
                             "data": audio_bytes,
                             "content_type": content_type,
-                            "format": fmt,
+                            "format": fmt or None,
                             "provider": media_provider,
-                            "model": str(body.get("model") or "") or None,
-                            "metadata": {"_provider_request": {"url": url, "payload": body}},
+                            # What the server says ran (its result headers), never the request echoed.
+                            "backend_id": served_backend,
+                            "model": served_model,
+                            "metadata": item_metadata,
                         }
                     ]
                 },

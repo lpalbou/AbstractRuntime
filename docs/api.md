@@ -53,7 +53,7 @@ Implementation: `src/abstractruntime/core/models.py`, `src/abstractruntime/core/
 - `WorkflowSpec`: in-memory workflow graph (`workflow_id`, `entry_node`, `nodes`).
 - `StepPlan`: node return value (what happens next): `effect`, `next_node`, or `complete_output`.
 - `Effect` / `EffectType`: durable side-effect request protocol (the runtime mediates execution).
-- `RunState` / `RunStatus`: durable checkpoint for a run, persisted by a `RunStore`.
+- `RunState` / `RunStatus`: durable checkpoint for a run, persisted by a `RunStore`. A FAILED run carries `error` (the sentence) and, when the failing effect gave them, `error_details` (its typed fields, JSON; for a capability call `failure_kind` = `request_refused` | `generation_failed`, see [AbstractCore integration](integrations/abstractcore.md#music-backends-and-models)).
 - `WaitState` / `WaitReason`: durable pause metadata for `WAIT_*` / `ASK_USER` / passthrough tool waits.
 
 Durability invariant: `RunState.vars` must remain JSON-serializable (`src/abstractruntime/core/models.py`). For large payloads use artifacts/offloading (`src/abstractruntime/storage/artifacts.py`, `src/abstractruntime/storage/offloading.py`).

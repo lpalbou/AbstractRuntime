@@ -3267,6 +3267,8 @@ class Runtime:
                         return controlled
                     run.status = RunStatus.FAILED
                     run.error = outcome.error or "unknown error"
+                    details = getattr(outcome, "error_details", None)
+                    run.error_details = copy.deepcopy(details) if isinstance(details, dict) else None
                     run.updated_at = utc_now_iso()
                     _advance_effect_seq()
                     self._save_run_state(run)

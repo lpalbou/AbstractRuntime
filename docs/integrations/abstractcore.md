@@ -262,12 +262,71 @@ Generate music:
 Effect(
     type=EffectType.LLM_CALL,
     payload={
-        "text": "Warm lo-fi piano with brushed drums.",
-        "output": {"modality": "music", "provider": "acemusic", "model": "ace-step", "format": "wav"},
+        "text": "An upbeat pop song with a bright synth hook.",
+        "output": {
+            "modality": "music",
+            "provider": "minimax-music3",  # or "abstractmusic:minimax-music3"; omit for the default
+            "lyrics": "[verse]\nCity lights are calling\n[chorus]\nWe run into the night",
+            "duration_s": 10,
+            "seed": 7,
+        },
     },
     result_key="music_result",
 )
 ```
+
+### Music backends and models
+
+The runtime keeps no list of music backends or models: they are the ones AbstractCore's capability
+registry holds. A plugin registers its backends and declares their models (`declare_models`); AbstractMusic
+registers `abstractmusic:acestep`, `abstractmusic:minimax-music3`, `abstractmusic:stable-audio-3`,
+`abstractmusic:stable-audio`, `abstractmusic:diffusers`, `abstractmusic:elevenlabs-music` and
+`abstractmusic:acemusic`. A plugin that registers another backend needs no runtime release.
+
+- **Naming the backend and the model**: `output.provider` names the backend, by full id
+  (`abstractmusic:minimax-music3`) or short name (`minimax-music3`); `output.model` names the model. The
+  VisualFlow `generate_music` node takes them as `music_provider` / `music_model`; the run facade's
+  `generate_music(output=...)`, an `LLM_CALL` effect and a remote runtime as `provider` / `model`. The runtime
+  sends both as named; AbstractCore decides (`CapabilityRegistry.select`): the request's backend, else the
+  backend that declares the request's model, else the host's setting (`music_backend`, `music_model_id`), else
+  the stored `output.music` route, else the highest-priority backend. A model from a lower level that the
+  selected backend does not run is not handed to it.
+- **No substitution**: a backend name that selects no registered backend, a model the named backend does not
+  run, and a host setting or stored route that no longer resolves fail the run with an error naming the value
+  and the registered backends.
+- **Request fields pass through unchanged**: `lyrics`, `duration_s`, `seed` and a backend's own options
+  (MiniMax-Music3's `allow_early_end`, `fade_out_s`, `ar_temperature`, `memory_mode` ...). On the
+  `generate_music` node, a backend's own options go in its `extra` object and each key is sent as a field of its
+  own; a key that would select the backend or model, or set a field the node already set differently, is
+  refused. The node and a remote runtime send no `format` unless one is named.
+- **What ran is stored with the artifact**: the output item's `backend_id` is the backend AbstractCore
+  selected and `model` the model the backend reported; the model it was handed, if any, is
+  `metadata.requested_model`. The artifact's `capability_metadata` keeps the backend's report (`model_id`,
+  `model_id_source`, `runtime`, settings ...); `producer.model` is the reported model, the runtime's own text
+  model is `producer.runtime_model`. A remote runtime reads the same from the server's
+  `X-AbstractCore-Music-Backend`, `X-AbstractCore-Music-Model` and `X-AbstractCore-Music-Metadata` headers.
+- **Discovery**: `list_music_providers(...)` returns `registered_backends` (`backend_id`, `name`, `priority`
+  of every registered music backend), the usable `providers`, `provider_details` (every provider record of
+  every registered backend, usable or not: `usable`, `metadata.models`, `metadata.cached_models`,
+  `metadata.reason`) and `declared_models` (one row per declared model: `backend_id`, `provider_id`,
+  `model_id`, `remote`, `downloaded`: whether its weights are on this machine, None for a remote service).
+  `list_music_models(provider=...)` lists the models that can run now for a backend named by full id or short
+  name and answers its `backend_id`; a name that selects nothing answers `available: false` with an `error`
+  naming the registered backends. Local discovery reads no music backend, model or endpoint from the
+  environment (credentials excepted).
+- **A failure says what kind it is**: a failed `LLM_CALL` with a non-text output (music, image, voice ...)
+  carries `error_details` on the effect outcome, the ledger step (`result.error_details`) and the failed run
+  (`RunState.error_details`): `failure_kind` is `request_refused` or `generation_failed`, with `message` (the
+  sentence from below, unchanged, = `RunState.error`), `exception` (the raised type), `capability`,
+  `named_by` (`request`, `host` or `stored_route`), `named_by_source` (the argument or setting, e.g.
+  `provider`, `music_backend`, `output.music route`) and `details`. A refusal is read with AbstractCore's
+  `refusal_attributes` (an exception on the explicit cause chain with `request_refused = True`; the runtime
+  names no exception class); from a remote server, it is the error body's `error.request_refused: true` (HTTP
+  400, or 409 when the host or a stored route named the refused value). A refused request is never retried and
+  an HTTP host answers it with 4xx; a generation failure keeps the retry policy (5xx).
+- **Which flow nodes need the AbstractCore handlers**: `abstractruntime.visualflow_compiler.LLM_CALL_NODE_TYPES`
+  (the node types the compiler lowers to `LLM_CALL`) and `MODEL_CALL_NODE_TYPES` (those plus `agent` and
+  `model_residency`). The compiler reads the same set, so a host cannot drift from it.
 
 Generate video:
 

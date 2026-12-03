@@ -127,6 +127,8 @@ def stub_music(monkeypatch, tmp_path) -> List[Dict[str, Any]]:
                 factory=lambda owner, bid=bid: _StubMusicBackend(bid, calls),
                 priority=spec["priority"],
             )
+            # A plugin declares its models at registration (AbstractCore routes by model from these only).
+            registry.declare_models("music", bid, spec["models"], remote=False)
 
     monkeypatch.setattr(CapabilityRegistry, "_ensure_plugins_loaded", plugins)
 
@@ -220,7 +222,7 @@ def test_remote_music_models_select_a_backend_by_full_id_or_short_name() -> None
             return {
                 "models": [
                     {"model_id": "Stub/alpha-1", "provider_id": "alpha", "backend_id": "stubmusic:alpha"},
-                    {"model_id": "Stub/beta-8bit", "provider_id": "beta-song"},
+                    {"model_id": "Stub/beta-8bit", "provider_id": "beta-song", "backend_id": "stubmusic:beta-song"},
                 ]
             }
 
@@ -230,6 +232,7 @@ def test_remote_music_models_select_a_backend_by_full_id_or_short_name() -> None
         ("alpha", {"alpha": ["Stub/alpha-1"]}),
         ("stubmusic:beta-song", {"beta-song": ["Stub/beta-8bit"]}),
         ("beta-song", {"beta-song": ["Stub/beta-8bit"]}),
+        ("Beta_Song", {"beta-song": ["Stub/beta-8bit"]}),
     ):
         assert client.list_music_models(provider=selector)["models_by_provider"] == expected, selector
 
@@ -554,7 +557,8 @@ def test_an_exception_declaring_request_refused_is_typed_and_never_retried(stub_
     assert child.status == RunStatus.FAILED
     details = child.error_details
     assert details["failure_kind"] == "request_refused"
-    assert details["exception"].endswith("_StubRequestRefusal")  # the refusing link of the cause chain
+    # The raised type; the refusal itself may sit below it on the explicit cause chain.
+    assert details["exception"] == ("builtins.RuntimeError" if prompt == "refuse it underneath" else f"{__name__}._StubRequestRefusal")
     assert (details["named_by"], details["named_by_source"]) == ("request", "lyrics_language")
     assert details["message"] == child.error
     assert len(stub_music) == 1 and _llm_call_attempts(rt, child.run_id) == 1
@@ -616,3 +620,119 @@ def test_the_model_call_node_types_are_the_ones_the_compiler_lowers() -> None:
         except ValueError:
             continue  # a node that needs more inputs than a prompt still compiled to its LLM_CALL handler
         assert plan.effect is not None and plan.effect.type == EffectType.LLM_CALL, node_type
+
+
+def test_a_stored_route_model_the_selected_backend_does_not_declare_is_not_handed_to_it(stub_music) -> None:
+    """The request names `alpha`; the stored route names only a model, which `beta-song` declares.
+    AbstractCore selects `alpha` (the request's level) and does not hand it the route's model, so
+    the backend never sees a model it cannot run (it used to, and its error was retried)."""
+    store = InMemoryArtifactStore()
+    rt, rid = _runtime(
+        store,
+        effect_policy=_retry_three_times(),
+        capability_defaults={"output.music": {"model": "Stub/beta-full"}},
+    )
+
+    item = _music_item(get_abstractcore_run_facade(rt).generate_music(rid, prompt="a song", output={"provider": "alpha"}))
+
+    (call,) = stub_music
+    assert call["backend_id"] == "stubmusic:alpha" and call.get("model") is None
+    assert item["backend_id"] == "stubmusic:alpha" and item["model"] == "Stub/alpha-1"
+
+
+# --------------------------------------------------------------------------- remote: what the server says
+
+
+class _MusicServer:
+    """A stub sender answering like AbstractCore's `/v1/audio/music` (no socket)."""
+
+    def __init__(self, status: int = 200, error: Dict[str, Any] | None = None) -> None:
+        self.status, self.error, self.calls = status, error, 0
+
+    def post_bytes(self, url, *, headers, json, timeout):
+        import httpx
+
+        self.calls += 1
+        if self.status != 200:
+            response = httpx.Response(self.status, request=httpx.Request("POST", url), json={"error": self.error or {}})
+            response.raise_for_status()
+        return HttpBinaryResponse(
+            content=WAV,
+            headers={
+                "content-type": "audio/wav",
+                "x-abstractcore-music-backend": "abstractmusic:minimax-music3",
+                "x-abstractcore-music-model": "AbstractFramework/minimax-music3-8bit",
+                "x-abstractcore-music-metadata": (
+                    '{"backend":"abstractmusic:minimax-music3","model_id":"AbstractFramework/minimax-music3-8bit",'
+                    '"model_id_source":"default","runtime":"mlx","caption":"caf%C3%A9"}'
+                ),
+            },
+        )
+
+
+def _remote_runtime(server: _MusicServer):
+    store = InMemoryArtifactStore()
+    client = RemoteAbstractCoreLLMClient(server_base_url="http://core.test", model="m", request_sender=server, artifact_store=store)
+    rt = Runtime(
+        run_store=InMemoryRunStore(),
+        ledger_store=InMemoryLedgerStore(),
+        artifact_store=store,
+        effect_handlers=build_effect_handlers(llm=client, artifact_store=store),
+        effect_policy=_retry_three_times(),
+    )
+    parent = WorkflowSpec("wf_parent", "done", {"done": lambda run, ctx: StepPlan(node_id="done", complete_output={"ok": True})})
+    rid = rt.start(workflow=parent, vars={})
+    rt.tick(workflow=parent, run_id=rid)
+    return rt, rid, store
+
+
+def test_a_remote_result_records_what_the_server_says_ran() -> None:
+    rt, rid, store = _remote_runtime(_MusicServer())
+
+    item = _music_item(get_abstractcore_run_facade(rt).generate_music(rid, prompt="a song", output={"provider": "minimax-music3"}))
+
+    assert item["backend_id"] == "abstractmusic:minimax-music3"
+    assert item["model"] == "AbstractFramework/minimax-music3-8bit"
+    assert item["metadata"]["model_id_source"] == "default" and item["metadata"]["runtime"] == "mlx"
+    assert item["metadata"]["caption"] == "café"  # percent-decoded
+    stored = store.get_metadata(item["artifact_id"]).metadata
+    assert stored["producer"]["model"] == "AbstractFramework/minimax-music3-8bit"
+    assert stored["capability_metadata"]["model_id_source"] == "default"
+
+
+@pytest.mark.parametrize(
+    "status, named_by, source",
+    [(400, "request", "provider"), (409, "host", "music_backend"), (409, "stored_route", "output.music route")],
+)
+def test_a_remote_refusal_is_typed_with_the_servers_sentence_and_never_retried(status, named_by, source) -> None:
+    sentence = "Unknown music backend selector: 'typo'. Registered music backends: abstractmusic:minimax-music3."
+    server = _MusicServer(
+        status,
+        {
+            "message": sentence,
+            "type": "request_refused",
+            "code": "bad_request",
+            "request_refused": True,
+            "named_by": named_by,
+            "named_by_source": source,
+        },
+    )
+    rt, rid, _store = _remote_runtime(server)
+
+    child = get_abstractcore_run_facade(rt).generate_music(rid, prompt="a song", output={"provider": "typo"})
+
+    assert child.status == RunStatus.FAILED
+    assert child.error == sentence and server.calls == 1
+    details = child.error_details
+    assert details["failure_kind"] == "request_refused"
+    assert (details["named_by"], details["named_by_source"]) == (named_by, source)
+
+
+def test_a_remote_server_error_without_the_refusal_flag_keeps_the_retry_policy() -> None:
+    server = _MusicServer(503, {"message": "busy", "type": "http_error", "code": "service_unavailable"})
+    rt, rid, _store = _remote_runtime(server)
+
+    child = get_abstractcore_run_facade(rt).generate_music(rid, prompt="a song", output={"provider": "minimax-music3"})
+
+    assert child.status == RunStatus.FAILED
+    assert child.error_details["failure_kind"] == "generation_failed" and server.calls == 3

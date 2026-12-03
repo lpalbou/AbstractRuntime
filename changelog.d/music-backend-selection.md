@@ -6,7 +6,7 @@
   chain declares `request_refused = True` (the contract AbstractCore owns: its selector errors and a
   `CapabilityUnavailableError` wrapping a refusal, a plugin's request and configuration errors; the runtime names
   no exception class), else `generation_failed`; with `message` (the sentence from below, unchanged), `exception`,
-  `capability`, `named_by` and `named_by_source` (read from the refusing exception: `request`, `stored_route`,
+  `capability`, `named_by` and `named_by_source` (read with AbstractCore's `refusal_attributes`, from the refusing exception: `request`, `stored_route`,
   `host`; absent when it does not say) and the exception's `details`. A refusal is never retried (AbstractMusic's
   refusals used to be retried under a retry policy); a generation failure keeps the policy. The new `RunState.error_details` holds the failing effect's typed fields on a FAILED
   run (stored by the JSON and SQLite run stores), so a host decides from them, never from the error text.
@@ -40,6 +40,14 @@
 
 ### Fixed
 
+- **A remote music request records what the AbstractCore server ran, and a server refusal is typed and not
+  retried** (`integrations/abstractcore/llm_client.py`). The result item's `backend_id`, `model` and `metadata`
+  come from the server's `X-AbstractCore-Music-Backend` / `-Model` / `-Metadata` headers (percent-decoded); they
+  were `None` and the request's model was echoed as the model (it is now `metadata.requested_model`). An error
+  response whose body says `error.request_refused: true` (400, or 409 when the host or a stored route named the
+  refused value) fails the run as `request_refused` with the server's sentence, `named_by` and
+  `named_by_source`, and is never retried; a 409 used to be retried three times and every refusal lost the
+  server's sentence. Other statuses keep the retry policy.
 - **A generated artifact records the model that produced it** (`integrations/abstractcore/llm_client.py`). The
   stored artifact's `capability_metadata` keeps what the capability reported, also when a plugin stored the bytes
   itself and returned its report on the artifact ref (it was dropped). `producer.model` and the output item's

@@ -15,9 +15,10 @@ exception that refuses the request as asked carries the attribute `request_refus
 (class or instance), and may carry `named_by` (`"request"`, `"host"`, `"stored_route"`) and
 `named_by_source` (the setting or argument name). AbstractCore sets it on its selector errors
 and on a `CapabilityUnavailableError` that wraps a refusal; AbstractMusic on its request and
-configuration errors. The runtime names no exception class of any package: it walks the
-explicit cause chain (`raise ... from e`) and the first link with `request_refused is True`
-decides, its own `named_by` / `named_by_source` included (absent = not known).
+configuration errors. The runtime names no exception class of any package and reads the
+contract with AbstractCore's one reader, `backend_selectors.refusal_attributes` (the first
+exception on the explicit cause chain whose `request_refused is True`, with its `named_by` /
+`named_by_source`; absent = not known).
 
 `capability_failure_details(exc)` returns the typed record that a failed `LLM_CALL` with a
 non-text output carries as `EffectOutcome.error_details`, the ledger step's
@@ -26,7 +27,7 @@ non-text output carries as `EffectOutcome.error_details`, the ledger step's
     {
       "failure_kind": "request_refused" | "generation_failed",
       "message": str(exc),                 # the sentence from below, unchanged
-      "exception": "<module>.<Class>",     # the raised type (the refusing link's, when refused)
+      "exception": "<module>.<Class>",     # the raised type
       "capability": "music",               # when the exception names it
       "named_by": "request" | "stored_route" | "host",   # when the refusing link says
       "named_by_source": "music_backend",  # when the refusing link says
@@ -36,7 +37,9 @@ non-text output carries as `EffectOutcome.error_details`, the ledger step's
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, Dict, Optional
+
+from abstractcore.capabilities.backend_selectors import refusal_attributes
 
 REQUEST_REFUSED = "request_refused"
 GENERATION_FAILED = "generation_failed"
@@ -44,15 +47,6 @@ GENERATION_FAILED = "generation_failed"
 
 def _qualified(cls: type) -> str:
     return f"{cls.__module__}.{cls.__qualname__}"
-
-
-def _cause_chain(exc: BaseException) -> Iterator[BaseException]:
-    seen = set()
-    current: Optional[BaseException] = exc
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        yield current
-        current = current.__cause__  # explicit `raise ... from e` only, never an unrelated context
 
 
 def _jsonable(value: Any) -> Any:
@@ -79,12 +73,11 @@ def capability_failure_details(exc: BaseException) -> Dict[str, Any]:
     if isinstance(details, dict) and details:
         out["details"] = _jsonable(details)
 
-    refusing = next((link for link in _cause_chain(exc) if getattr(link, "request_refused", False) is True), None)
-    if refusing is not None:
+    refusal = refusal_attributes(exc)
+    if refusal:
         out["failure_kind"] = REQUEST_REFUSED
-        out["exception"] = _qualified(type(refusing))
-        named_by = _text(getattr(refusing, "named_by", None))
-        source = _text(getattr(refusing, "named_by_source", None))
+        named_by = _text(refusal.get("named_by"))
+        source = _text(refusal.get("named_by_source"))
         if named_by:
             out["named_by"] = named_by
         if source:

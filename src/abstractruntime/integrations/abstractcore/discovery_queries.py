@@ -217,33 +217,21 @@ def _music_model_id(value: Any) -> str:
     return ""
 
 
-def _music_selector_text(value: Any) -> str:
-    """AbstractCore's spelling rule for a backend selector (case and `_`/`-` ignored)."""
-    return str(value or "").strip().lower().replace("_", "-") if isinstance(value, str) else ""
-
-
 def _music_record_matches_selector(item: Any, selector: Any) -> bool:
     """True when a provider/model record belongs to the backend `selector` names.
 
-    `selector` is a full backend id (`abstractmusic:minimax-music3`) or its short name
-    (`minimax-music3`); a record names its backend by `backend_id` and/or a short
-    `provider_id`. Both spellings select the same records, whichever the record carries.
-    No list of backend names is involved: the record and the selector decide.
+    A record names its backend twice, by full id (`backend_id`, `abstractmusic:minimax-music3`)
+    and by short name (`provider_id`, `minimax-music3`), so either spelling of the selector
+    matches one of them. The spelling rule (case and `_`/`-`) is AbstractCore's
+    (`normalize_backend_selector`); which backend a name selects is decided by AbstractCore
+    (`resolve_backend_id` locally, the server remotely), never here.
     """
-    wanted = _music_selector_text(selector)
+    from abstractcore.capabilities.backend_selectors import normalize_backend_selector
+
+    wanted = normalize_backend_selector(selector)
     if not wanted or not isinstance(item, dict):
         return False
-    names = {
-        _music_selector_text(item.get(key))
-        for key in ("provider", "provider_id", "owned_by", "backend", "backend_id")
-    } - {""}
-    if wanted in names:
-        return True
-    full_ids = {name for name in names if ":" in name}
-    if ":" in wanted:
-        # A full id selects a record that carries only the short name of that id.
-        return not full_ids and wanted.rsplit(":", 1)[-1] in names
-    return any(name.rsplit(":", 1)[-1] == wanted for name in full_ids)
+    return wanted in {normalize_backend_selector(item.get(key)) for key in ("backend_id", "provider_id", "provider")}
 
 
 def _music_registered_backends(registry: Any) -> list[Dict[str, Any]]:

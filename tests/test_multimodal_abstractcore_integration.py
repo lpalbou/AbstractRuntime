@@ -2205,7 +2205,15 @@ class _RemoteMusicSender:
 
     def post_bytes(self, url, *, headers, json, timeout):
         self.calls.append({"method": "POST", "url": url, "headers": headers, "json": json, "timeout": timeout})
-        return HttpBinaryResponse(content=b"wav-music", headers={"content-type": "audio/wav"})
+        return HttpBinaryResponse(
+            content=b"wav-music",
+            headers={
+                "content-type": "audio/wav",
+                # What the server ran (AbstractCore's music result headers).
+                "x-abstractcore-music-backend": "abstractmusic:acestep",
+                "x-abstractcore-music-model": "ace-step",
+            },
+        )
 
 
 def test_remote_music_output_uses_music_endpoint_and_stores_artifact() -> None:
@@ -2245,6 +2253,8 @@ def test_remote_music_output_uses_music_endpoint_and_stores_artifact() -> None:
     assert artifact.metadata.tags["node_id"] == "n-music"
     assert out["media_provider"] == "acemusic"
     assert out["media_model"] == "ace-step"
+    assert item["backend_id"] == "abstractmusic:acestep"
+    assert item["metadata"]["requested_model"] == "ace-step"
 
 
 def test_remote_music_output_rejects_legacy_backend_fields() -> None:

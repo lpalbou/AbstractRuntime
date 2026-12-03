@@ -13752,6 +13752,81 @@ def _merge_remote_media_content(existing: Any, *, media: Optional[List[Any]]) ->
     return _remote_media_content_items(text=existing_text, media=media)
 
 
+class RemoteRequestRefused(RuntimeError):
+    """An AbstractCore server refused the request as asked: its error body carried
+    `error.request_refused: true` (HTTP 400, or 409 when the host or a stored route named the
+    refused value). Carries AbstractCore's refusal contract (`request_refused`, `named_by`,
+    `named_by_source`), so it is typed `request_refused` and never retried, whatever the status;
+    the message is the server's sentence."""
+
+    request_refused = True
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        named_by: Optional[str] = None,
+        named_by_source: Optional[str] = None,
+        status_code: Optional[int] = None,
+    ) -> None:
+        super().__init__(message)
+        self.named_by = named_by
+        self.named_by_source = named_by_source
+        self.status_code = status_code
+
+
+def _remote_request_refusal(exc: BaseException) -> Optional[RemoteRequestRefused]:
+    """The server's refusal carried by an HTTP error (`exc.response`), or None for any other failure."""
+    response = getattr(exc, "response", None)
+    json_fn = getattr(response, "json", None)
+    if not callable(json_fn):
+        return None
+    try:
+        payload = json_fn()
+    except Exception:
+        return None
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict) or error.get("request_refused") is not True:
+        return None
+    message = error.get("message")
+    named_by = error.get("named_by")
+    source = error.get("named_by_source")
+    status = getattr(response, "status_code", None)
+    return RemoteRequestRefused(
+        str(message) if isinstance(message, str) and message.strip() else str(exc),
+        named_by=named_by if isinstance(named_by, str) and named_by.strip() else None,
+        named_by_source=source if isinstance(source, str) and source.strip() else None,
+        status_code=status if isinstance(status, int) else None,
+    )
+
+
+# AbstractCore server's music result headers (`server/audio_endpoints.py`): printable ASCII,
+# anything else percent-encoded; the metadata is compact JSON, absent when over 4 KiB.
+_MUSIC_BACKEND_HEADER = "x-abstractcore-music-backend"
+_MUSIC_MODEL_HEADER = "x-abstractcore-music-model"
+_MUSIC_METADATA_HEADER = "x-abstractcore-music-metadata"
+
+
+def _remote_music_result_identity(headers: Dict[str, str]) -> Tuple[Optional[str], Optional[str], Dict[str, Any]]:
+    """(backend_id, model, metadata) the server reported for the music it generated."""
+    from urllib.parse import unquote
+
+    by_name = {str(k).lower(): v for k, v in dict(headers or {}).items()}
+
+    def _text(name: str) -> Optional[str]:
+        value = by_name.get(name)
+        return unquote(value).strip() or None if isinstance(value, str) and value.strip() else None
+
+    metadata: Dict[str, Any] = {}
+    raw = _text(_MUSIC_METADATA_HEADER)
+    if raw is not None:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError(f"{_MUSIC_METADATA_HEADER} is not a JSON object: {raw[:200]!r}")
+        metadata = parsed
+    return _text(_MUSIC_BACKEND_HEADER), _text(_MUSIC_MODEL_HEADER), metadata
+
+
 class RemoteAbstractCoreLLMClient:
     """Remote LLM client calling an AbstractCore server endpoint."""
 
@@ -16517,7 +16592,18 @@ class RemoteAbstractCoreLLMClient:
             body["base_url"] = base_url.strip()
 
         url = _join_core_v1_url(self._server_base_url, "/audio/music")
-        audio_bytes, resp_headers = self._post_bytes(url, headers=headers, json_body=body)
+        try:
+            audio_bytes, resp_headers = self._post_bytes(url, headers=headers, json_body=body)
+        except Exception as exc:
+            refusal = _remote_request_refusal(exc)
+            if refusal is not None:
+                raise refusal from exc
+            raise
+        served_backend, served_model, served_metadata = _remote_music_result_identity(resp_headers)
+        item_metadata: Dict[str, Any] = dict(served_metadata)
+        if body.get("model") is not None:
+            item_metadata.setdefault("requested_model", body.get("model"))
+        item_metadata["_provider_request"] = {"url": url, "payload": body}
         named_type = f"audio/{fmt}" if fmt else "application/octet-stream"
         content_type = str(resp_headers.get("content-type") or named_type).split(";", 1)[0].strip() or named_type
         media_provider = str(body.get("provider") or "abstractcore-server").strip() or "abstractcore-server"
@@ -16538,8 +16624,10 @@ class RemoteAbstractCoreLLMClient:
                             "content_type": content_type,
                             "format": fmt or None,
                             "provider": media_provider,
-                            "model": str(body.get("model") or "") or None,
-                            "metadata": {"_provider_request": {"url": url, "payload": body}},
+                            # What the server says ran (its result headers), never the request echoed.
+                            "backend_id": served_backend,
+                            "model": served_model,
+                            "metadata": item_metadata,
                         }
                     ]
                 },

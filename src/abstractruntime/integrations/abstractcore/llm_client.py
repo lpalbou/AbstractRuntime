@@ -5611,6 +5611,21 @@ def _local_model_residency_load_failure(
 
 
 def _local_capability_residency_core(holder: Any) -> Any:
+    """The AbstractCore capabilities a residency load / list / unload acts on: THE SAME ones the
+    client's media generation runs on, so a model a generation loaded is listed and unloadable,
+    and a model loaded here is the one the next generation uses (one copy of the weights).
+
+    - a pool (`MultiLocalAbstractCoreLLMClient`, what a host such as the gateway runs): its media
+      host's provider (AbstractCore's capability host, `_media_host_client()._llm`), where every
+      media-only request runs;
+    - a single `LocalAbstractCoreLLMClient` (no media host): a capability core of its own, as
+      before; its resident images run there (`_resident_capability_core_for`), its other media
+      outputs on its text provider.
+
+    Capability plugins hold their models per capability instance (AbstractMusic, AbstractVision)
+    or process-wide (AbstractVoice); a second AbstractCore here (the server's capability core,
+    used before) made a model a generation loaded invisible to the listing, and a preload a
+    second copy the generation did not use."""
     core = getattr(holder, "_capability_residency_core", None)
     if core is not None:
         return core
@@ -5624,11 +5639,17 @@ def _local_capability_residency_core(holder: Any) -> Any:
         core = getattr(holder, "_capability_residency_core", None)
         if core is not None:
             return core
-        try:
-            from abstractcore.server.capability_generation import create_capability_generation_core  # type: ignore
-        except Exception as exc:  # noqa: BLE001
-            raise RuntimeError(f"AbstractCore capability residency bridge is unavailable: {exc}") from exc
-        core = create_capability_generation_core()
+        media_host = getattr(holder, "_media_host_client", None)
+        if callable(media_host):
+            core = getattr(media_host(), "_llm", None)
+            if core is None:
+                raise RuntimeError("The pool's media host has no AbstractCore provider to hold capability models.")
+        else:
+            try:
+                from abstractcore.server.capability_generation import create_capability_generation_core  # type: ignore
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(f"AbstractCore capability residency bridge is unavailable: {exc}") from exc
+            core = create_capability_generation_core()
         setattr(holder, "_capability_residency_core", core)
         return core
 
@@ -5647,6 +5668,46 @@ def _local_capability_residency_target(core: Any, task: str) -> Tuple[Any, str]:
         # abstractvision's facade owns image, upscale AND video residency.
         return getattr(core, "vision", None), "vision"
     raise ValueError(f"Unsupported local capability residency task: {task!r}")
+
+
+_NO_UNLOAD_OUTCOME = "The backend's answer states no unload outcome (neither unloaded nor nothing loaded)."
+
+
+def _capability_unload_outcome(answer: Any) -> Tuple[bool, bool, Optional[str], Optional[str]]:
+    """`(unloaded, ok, reason, message)` from a capability plugin's `unload_resident_model`
+    answer. An unload succeeds only on positive evidence. First matching line wins:
+
+    | the answer says                                   | unloaded | ok    | reason          |
+    |---------------------------------------------------|----------|-------|-----------------|
+    | an `error` (`{"code", "message"}` or text)        | false    | false | its code, else `unload_failed` |
+    | `state: "failed"` (with or without an error)      | false    | false | `unload_failed` |
+    | `unloaded: true`, or `state: "unloaded"`          | true     | true  | -               |
+    | `state: "not_loaded"` (nothing was loaded)        | false    | true  | `not_loaded`    |
+    | `loaded: true` or `resident: true`                | false    | false | `still_loaded`  |
+    | `unloaded: false` and nothing above               | false    | false | `not_unloaded`  |
+    | anything else (`{}`, not a mapping, `state: "active"` ...) | false | false | `no_outcome` |
+
+    `in_use` (AbstractMusic: a generation holds the model) arrives as the error's code."""
+    if not isinstance(answer, dict):
+        return False, False, "no_outcome", _NO_UNLOAD_OUTCOME
+    error = answer.get("error")
+    state = str(answer.get("state") or "").strip().lower()
+    if isinstance(error, dict) and error:
+        code = str(error.get("code") or "").strip() or "unload_failed"
+        return False, False, code, (str(error.get("message") or "").strip() or None)
+    if isinstance(error, str) and error.strip():
+        return False, False, "unload_failed", error.strip()
+    if state == "failed":
+        return False, False, "unload_failed", None
+    if _residency_bool(answer.get("unloaded")) is True or state == "unloaded":
+        return True, True, None, None
+    if state == "not_loaded":
+        return False, True, "not_loaded", None
+    if _residency_bool(answer.get("loaded")) is True or _residency_bool(answer.get("resident")) is True:
+        return False, False, "still_loaded", None
+    if _residency_bool(answer.get("unloaded")) is False:
+        return False, False, "not_unloaded", None
+    return False, False, "no_outcome", _NO_UNLOAD_OUTCOME
 
 
 def _local_capability_residency_record(record: Dict[str, Any], *, task: str, source: str) -> Dict[str, Any]:
@@ -5761,7 +5822,27 @@ def _local_all_model_residency_result(
     return _with_local_model_residency_summary(result, operation="list_loaded", models=records)
 
 
-def _local_capability_residency_loaded_new(runtime: Dict[str, Any]) -> bool:
+def _capability_holds_model(target: Any, *, provider: str, model: str) -> Optional[bool]:
+    """Whether a capability's own listing (`list_loaded_models`) shows `model` loaded now; None
+    when it cannot say (no listing, no model named, the listing failed)."""
+    lister = getattr(target, "list_loaded_models", None)
+    if not callable(lister) or not model:
+        return None
+    filters: Dict[str, Any] = {"model": model}
+    if provider:
+        filters["provider"] = provider
+    try:
+        rows = list(lister(filters) or [])
+    except Exception:  # noqa: BLE001 - no evidence either way
+        return None
+    return any(isinstance(r, dict) and r.get("loaded") is not False and r.get("resident") is not False for r in rows)
+
+
+def _local_capability_residency_loaded_new(runtime: Dict[str, Any], *, held_before: Optional[bool] = None) -> bool:
+    """Whether a capability load loaded its model NOW, on positive evidence: the plugin's own
+    flag (`loaded_new`, `created_new` ...), else its engine cache before / after, else (a plugin
+    whose answer says neither, AbstractMusic) its listing: not held before the load and loaded
+    after. False when nothing says it."""
     for key in ("loaded_new", "created_new", "created", "warmed_new", "preloaded_new"):
         parsed = _residency_bool(runtime.get(key))
         if parsed is not None:
@@ -5772,6 +5853,8 @@ def _local_capability_residency_loaded_new(runtime: Dict[str, Any]) -> bool:
         after = _residency_bool(details.get("engine_cached_after"))
         if before is not None and after is not None:
             return bool(after and not before)
+    if held_before is False and runtime.get("loaded") is True:
+        return True
     return False
 
 
@@ -5865,6 +5948,10 @@ def _local_capability_residency_result(
             method = getattr(target, "load_resident_model", None)
             if not callable(method):
                 raise RuntimeError(f"Local {capability} capability does not expose load_resident_model.")
+            # What the capability held for this model BEFORE the load, in its own listing: a plugin
+            # whose load answer does not say whether it loaded now (AbstractMusic's does not) is
+            # read on that evidence (`_local_capability_residency_loaded_new`).
+            held_before = _capability_holds_model(target, provider=provider_s, model=model_s)
             runtime = _local_capability_residency_record(dict(method(payload) or {}), task=task_s, source=source)
             if runtime.get("loaded") is not True:
                 runtime_error = runtime.get("error")
@@ -5883,7 +5970,7 @@ def _local_capability_residency_result(
                     message=message,
                     source=source,
                 )
-            loaded_new = _local_capability_residency_loaded_new(runtime)
+            loaded_new = _local_capability_residency_loaded_new(runtime, held_before=held_before)
             return _with_local_model_residency_summary(
                 {
                     "ok": True,
@@ -5905,21 +5992,29 @@ def _local_capability_residency_result(
             method = getattr(target, "unload_resident_model", None)
             if not callable(method):
                 raise RuntimeError(f"Local {capability} capability does not expose unload_resident_model.")
-            runtime = _local_capability_residency_record(dict(method(payload) or {}), task=task_s, source=source)
-            unloaded = _residency_bool(runtime.get("unloaded"))
-            changed = bool(unloaded is not False)
+            raw_answer = method(payload)
+            answer = dict(raw_answer) if isinstance(raw_answer, dict) else {}
+            runtime = _local_capability_residency_record(answer, task=task_s, source=source)
+            changed, ok, reason, message = _capability_unload_outcome(raw_answer)
+            result: Dict[str, Any] = {
+                "ok": ok,
+                "supported": True,
+                "operation": "unload",
+                "task": task_s,
+                "provider": provider_s or runtime.get("provider"),
+                "model": model_s or runtime.get("model"),
+                "unloaded": changed,
+                "runtime": runtime,
+                "diagnostics": {"source": source, "capability": capability, "unloaded": changed},
+            }
+            if reason is not None:
+                # Why nothing was unloaded, as the plugin said it (`in_use`: a generation holds
+                # the model; `not_loaded`: nothing was loaded): the host shows it, never "unloaded".
+                result["reason"] = reason
+                if message:
+                    result["error"] = message
             return _with_local_model_residency_summary(
-                {
-                    "ok": True,
-                    "supported": True,
-                    "operation": "unload",
-                    "task": task_s,
-                    "provider": provider_s or runtime.get("provider"),
-                    "model": model_s or runtime.get("model"),
-                    "unloaded": changed,
-                    "runtime": runtime,
-                    "diagnostics": {"source": source, "capability": capability, "unloaded": changed},
-                },
+                result,
                 operation="unload",
                 runtime=runtime,
                 action="unloaded" if changed else "not_unloaded",
@@ -6541,6 +6636,10 @@ def _generated_artifact_descriptor_and_metadata(
         producer["model"] = model
     if backend:
         producer["backend"] = backend
+    # How the backend chose the model it ran ("request", "backend default" ...), as it reported it.
+    model_id_source = item_metadata.get("model_id_source") if isinstance(item_metadata, dict) else None
+    if isinstance(model_id_source, str) and model_id_source.strip():
+        producer["model_id_source"] = model_id_source.strip()
     runtime_provider = str(tags.get("provider") or "").strip()
     runtime_model = str(tags.get("model") or "").strip()
     if runtime_provider and runtime_provider != provider:
@@ -6775,6 +6874,21 @@ def _normalize_generated_item(
         item_metadata=item_metadata,
         item_model=item_model,
     )
+    # The artifact's `model` / `provider` tags name what PRODUCED it, like its descriptor: the
+    # model the capability backend reported, never the runtime's own text model (`media-only`
+    # on AbstractCore's capability host), which stays as `runtime_model` / `runtime_provider`.
+    producer = descriptor.get("producer") if isinstance(descriptor.get("producer"), dict) else {}
+    backend_id = str(_field(item, "backend_id", "") or "").strip()
+    for key, produced in (("model", producer.get("model")), ("provider", producer.get("provider"))):
+        runtime_value = tags.get(key)
+        if isinstance(produced, str) and produced.strip():
+            tags[key] = produced.strip()
+        elif backend_id:
+            tags.pop(key, None)  # a capability produced it and reported none: no claim
+        if runtime_value and runtime_value != tags.get(key):
+            tags[f"runtime_{key}"] = runtime_value
+    if backend_id:
+        tags["backend"] = backend_id
 
     if artifact_ref is None and isinstance(data, (bytes, bytearray)):
         tags.update({"kind": "generated_media"})
@@ -7751,6 +7865,79 @@ def _coerce_core_config_file(path: Optional[str | Path]) -> Optional[str]:
 # so the refusal below can say it out loud; AbstractCore canonicalizes it to
 # the storage key `input.text`.
 TEXT_CAPABILITY_ROUTE_KEY = "output.text"
+
+
+class DefaultsChange:
+    """What a pool's `set_default_provider_model` / `set_capability_defaults` did.
+
+    Truthy when something changed (the bool these returned before). `to_dict()`:
+
+        {"changed": bool,
+         "applied": "now" | "after_running_generation" | "refused",
+         "applies_after": "the running generation" | None,
+         "error": None | "<the model that would not unload, and why>",
+         "media_host": None | {"retired", "deferred", "refused", "reason", "unloads": [...]}}
+
+    - `now`: in force for the next request (capability routes are handed to the running media
+      host in place; nothing is unloaded).
+    - `after_running_generation`: the change needs a new media host (its provider-agnostic
+      settings changed) and a model it holds is generating: the setting is saved, and requests
+      that arrive before that generation ends still run on the old media host and its old
+      settings; the host is rebuilt as soon as it ends.
+    - `refused`: the change needs a new media host and a model it holds could not be unloaded:
+      NOTHING was applied (the stored setting and the running host are both still the old
+      ones), `changed` is false and `error` names the model and why.
+    """
+
+    __slots__ = ("changed", "media_host")
+
+    def __init__(self, changed: bool, *, media_host: Optional[Dict[str, Any]] = None) -> None:
+        self.changed = bool(changed)
+        self.media_host = dict(media_host) if isinstance(media_host, dict) else None
+
+    def __bool__(self) -> bool:
+        return self.changed
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, DefaultsChange):
+            return self.to_dict() == other.to_dict()
+        if isinstance(other, bool):
+            return self.changed is other
+        return NotImplemented
+
+    __hash__ = None  # type: ignore[assignment]
+
+    @property
+    def applied(self) -> str:
+        report = self.media_host or {}
+        if report.get("refused"):
+            return "refused"
+        if report.get("deferred"):
+            return "after_running_generation"
+        return "now"
+
+    def to_dict(self) -> Dict[str, Any]:
+        report = self.media_host or {}
+        error = None
+        if report.get("refused"):
+            blocked = [u for u in report.get("unloads") or [] if not (u.get("unloaded") or u.get("reason") == "not_loaded")]
+            error = "; ".join(
+                f"the {u.get('capability')} model {u.get('model')} could not be unloaded ({u.get('reason')}"
+                + (f": {u.get('error')}" if u.get("error") else "")
+                + ")"
+                for u in blocked
+            ) or str(report.get("error") or "the media host could not be rebuilt")
+            error += "; nothing was changed."
+        return {
+            "changed": self.changed,
+            "applied": self.applied,
+            "applies_after": "the running generation" if self.applied == "after_running_generation" else None,
+            "error": error,
+            "media_host": dict(report) if report else None,
+        }
+
+    def __repr__(self) -> str:
+        return f"DefaultsChange({self.to_dict()!r})"
 
 
 class NoDefaultProviderConfigured(ValueError):
@@ -9656,6 +9843,23 @@ class LocalAbstractCoreLLMClient:
             provider=provider,
         )
 
+    def resolve_capability_selection(
+        self,
+        capability: str,
+        *,
+        provider: Any = None,
+        model: Any = None,
+        route_backend: Any = None,
+        route_model: Any = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """See `discovery_queries.local_resolve_capability_selection`."""
+        from .discovery_queries import local_resolve_capability_selection
+
+        return local_resolve_capability_selection(
+            capability, provider=provider, model=model, route_backend=route_backend, route_model=route_model
+        )
+
     def list_vision_provider_models(
         self,
         *,
@@ -10663,8 +10867,9 @@ class MultiLocalAbstractCoreLLMClient:
         model: Optional[str],
         llm_kwargs: Optional[Dict[str, Any]] = None,
         capability_defaults: Optional[Any] = _UNSET,
-    ) -> bool:
-        """Re-point the pool's DEFAULT identity in place. Returns True if it changed.
+    ) -> "DefaultsChange":
+        """Re-point the pool's DEFAULT identity in place. Answers a `DefaultsChange`: true when
+        it changed (as the bool it used to be), and `to_dict()` says when it applies.
 
         A default is a DEFAULT: the execution host resolves it once at
         construction, but the operator may change it at any moment from the
@@ -10708,6 +10913,7 @@ class MultiLocalAbstractCoreLLMClient:
         capability_changed = False
         previous_defaults = dict(getattr(self, "_capability_defaults", {}) or {})
         previous_explicit = bool(getattr(self, "_capability_defaults_explicit", False))
+        normalized_defaults, explicit_defaults = previous_defaults, previous_explicit
         if capability_defaults is not _UNSET:
             normalized_defaults = _normalize_core_capability_defaults(capability_defaults)
             explicit_defaults = capability_defaults is not None
@@ -10715,9 +10921,6 @@ class MultiLocalAbstractCoreLLMClient:
                 normalized_defaults != getattr(self, "_capability_defaults", {})
                 or explicit_defaults != getattr(self, "_capability_defaults_explicit", False)
             )
-            if capability_changed:
-                self._capability_defaults = normalized_defaults
-                self._capability_defaults_explicit = explicit_defaults
 
         identity_changed = (
             provider_s != str(getattr(self, "_default_provider", "") or "")
@@ -10725,7 +10928,22 @@ class MultiLocalAbstractCoreLLMClient:
             or next_kwargs != dict(getattr(self, "_llm_kwargs", None) or {})
         )
         if not identity_changed and not capability_changed:
-            return False
+            return DefaultsChange(False)
+        # The media host takes new capability ROUTES in place (`_push_capability_routes`); only
+        # a change of the provider-agnostic settings it was built with (the `llm_kwargs` half
+        # `_split_connection_scoped_llm_kwargs` keeps: timeouts, tracing, a capability
+        # plugin's own settings ...) needs a new host. That rebuild is checked FIRST, before
+        # anything is applied: refused, the save changes nothing (old settings, old host).
+        previous_shared, _ = _split_connection_scoped_llm_kwargs(getattr(self, "_llm_kwargs", None))
+        next_shared, _ = _split_connection_scoped_llm_kwargs(next_kwargs)
+        media_host_report: Optional[Dict[str, Any]] = None
+        if dict(previous_shared) != dict(next_shared) and self.__dict__.get("_media_host") is not None:
+            media_host_report = self._retire_media_host("media host settings changed")
+            if media_host_report.get("refused"):
+                return DefaultsChange(False, media_host=media_host_report)
+        if capability_changed:
+            self._capability_defaults = normalized_defaults
+            self._capability_defaults_explicit = explicit_defaults
         if not identity_changed and not _text_route_changed(
             previous_defaults, previous_explicit,
             self._capability_defaults, bool(getattr(self, "_capability_defaults_explicit", False)),
@@ -10738,35 +10956,16 @@ class MultiLocalAbstractCoreLLMClient:
             # stayed resident with no pool holding it ("resident ~5.4 GiB +
             # 8.3 GiB cache ... still in use by runtime client X, runtime client
             # Y; not ejected"). The text model and its connection did not move:
-            # keep every pooled client and hand it the new routes in place (core
-            # reads them per request); only the media host and the capability
-            # residency core are rebuilt.
-            self.__dict__.pop("_media_host", None)
-            self._retire_capability_residency_core()
-            routes = self._capability_defaults if self._capability_defaults_explicit else None
-            for pooled in list(dict(getattr(self, "_clients", {}) or {}).values()) + list(
-                dict(getattr(self, "_override_clients", {}) or {}).values()
-            ):
-                try:
-                    pooled._capability_defaults = _normalize_core_capability_defaults(routes)
-                    if routes is None:
-                        # Back to INHERIT: the provider reads the config file
-                        # again (core treats a None scope as "not pushed").
-                        for target in (pooled, getattr(pooled, "_llm", None)):
-                            if target is not None:
-                                setattr(target, "_abstractcore_capability_defaults", None)
-                    else:
-                        _attach_core_execution_context_to_client(
-                            pooled, core_config_file=self._core_config_file, capability_defaults=routes,
-                        )
-                except Exception:  # noqa: BLE001 - a fake / foreign client keeps its routes
-                    pass
-            return True
+            # keep every pooled client, the media host included, and hand it the
+            # new routes in place (core reads them per request): the models the
+            # media host holds stay, and the next request runs on the new route.
+            self._push_capability_routes()
+            return DefaultsChange(True, media_host=media_host_report)
 
         self._llm_kwargs = next_kwargs
-        # The media-only client carries the capability defaults and the shared kwargs: rebuilt
-        # lazily on the next media request.
-        self.__dict__.pop("_media_host", None)
+        if capability_changed:
+            # The media host keeps its capabilities and takes the new routes in place.
+            self._push_capability_routes(media_host_only=True)
         self._default_provider = provider_s
         self._default_model = model_s
         # Evict the shared pool: entries built for the OLD default carry its
@@ -10809,11 +11008,6 @@ class MultiLocalAbstractCoreLLMClient:
                     f"🔒 override eviction skipped (locked): {override_key[0]}/{override_key[1]}"
                 )
             self._override_clients = kept_overrides
-        if capability_changed:
-            # The capability routes changed: the residency core re-reads them.
-            # Its resident engines (TTS/STT/image/music) are unloaded first --
-            # dropping the core used to leave them in memory, unreachable.
-            self._retire_capability_residency_core()
         # CLEAN SWITCH (M1 finding, 2026-09-25): evicting a pool entry only
         # dropped a Python reference. An in-process model (MLX / HuggingFace)
         # the new pool no longer uses stayed resident -- 17.36 GB measured
@@ -10846,7 +11040,35 @@ class MultiLocalAbstractCoreLLMClient:
             else:
                 self._default_client = None
         self._llm = getattr(self._default_client, "_llm", None)
-        return True
+        return DefaultsChange(True, media_host=media_host_report)
+
+    def _push_capability_routes(self, *, media_host_only: bool = False) -> None:
+        """THE way new capability routes reach clients that keep running: each pooled client
+        (unless `media_host_only`) and the media host gets the pool's routes in place; core reads
+        them per request, so the next request runs on the new route and nothing is rebuilt (the
+        media host keeps its capability instances and the models they hold)."""
+        routes = self._capability_defaults if self._capability_defaults_explicit else None
+        targets: List[Any] = [] if media_host_only else list(dict(getattr(self, "_clients", {}) or {}).values()) + list(
+            dict(getattr(self, "_override_clients", {}) or {}).values()
+        )
+        media_host = self.__dict__.get("_media_host")
+        if media_host is not None:
+            targets.append(media_host)
+        for client in targets:
+            try:
+                client._capability_defaults = _normalize_core_capability_defaults(routes)
+                if routes is None:
+                    # Back to INHERIT: the provider reads the config file
+                    # again (core treats a None scope as "not pushed").
+                    for target in (client, getattr(client, "_llm", None)):
+                        if target is not None:
+                            setattr(target, "_abstractcore_capability_defaults", None)
+                else:
+                    _attach_core_execution_context_to_client(
+                        client, core_config_file=self._core_config_file, capability_defaults=routes,
+                    )
+            except Exception:  # noqa: BLE001 - a fake / foreign client keeps its routes
+                pass
 
     def _eject_models_dropped_by_switch(self, dropped: List[Tuple[Tuple[str, str], Any]]) -> None:
         """Eject, process-wide, every in-process model a default switch dropped
@@ -10997,32 +11219,131 @@ class MultiLocalAbstractCoreLLMClient:
             self._pending_ejects.pop(label, None)
             self.__dict__.get("_pending_eject_refs", {}).pop(label, None)
 
-    def _retire_capability_residency_core(self) -> None:
-        core = getattr(self, "_capability_residency_core", None)
-        self._capability_residency_core = None
-        if core is None:
-            return
-        for facade_name in ("vision", "voice", "audio", "music"):
-            try:
-                facade = getattr(core, facade_name, None)
-                lister = getattr(facade, "list_resident_models", None) or getattr(facade, "list_loaded_models", None)
-                unloader = getattr(facade, "unload_resident_model", None)
-                if not callable(lister) or not callable(unloader):
-                    continue
-                for record in list(lister({}) or []):
-                    if not isinstance(record, dict) or record.get("resident") is False:
-                        continue
-                    selector = {k: record.get(k) for k in ("task", "provider", "model", "load_id") if record.get(k)}
-                    unloader(selector)
-                    logger.info(f"capability routes changed: unloaded {facade_name} model {record.get('model')}")
-            except Exception as exc:  # noqa: BLE001 - one facade must not keep the others resident
-                logger.warning(f"capability routes changed: could not unload the {facade_name} models: {exc}")
+    def _retire_media_host(self, reason: str) -> Dict[str, Any]:
+        """THE way the pool's media host is dropped (a capability route or a provider-agnostic
+        setting changed): the models its AbstractCore capabilities hold (music, image, voice
+        ...) are unloaded first, through the host's own provider (and the residency core, the
+        same provider once a residency call ran), each unload's outcome read
+        (`_capability_unload_outcome`). The host is dropped only when every model is unloaded
+        (or nothing was loaded); the next media request builds a new one.
 
-    def set_capability_defaults(self, capability_defaults: Optional[Any]) -> bool:
+        A model a generation holds (`in_use`) is never abandoned: as for a text model a switch
+        drops while it generates (`_defer_eject`), the change is DEFERRED: the host keeps
+        serving (with its settings) until the generation ends, then it is retired and the next
+        request builds the new one. Any other unload failure keeps the host too (refused: a
+        dropped host would leave the model in memory, unreachable). Either is reported in
+        `residency_eject_diagnostics()["media_host_retire"]`."""
+        use_lock = self.__dict__.setdefault("_media_host_use_lock", threading.Lock())
+        lock = self.__dict__.setdefault("_media_host_lock", threading.Lock())
+        with use_lock, lock:
+            host = self.__dict__.get("_media_host")
+            in_flight = int((self.__dict__.get("_media_host_users") or {}).get(id(host), 0)) if host is not None else 0
+            if in_flight:
+                # A media request holds this host (it may not have reached its model yet): its
+                # models are not touched; the retire waits for it to end.
+                report = {"retired": False, "deferred": True, "refused": False, "reason": reason,
+                          "since": time.time(), "unloads": [], "requests_in_flight": in_flight}
+                self.__dict__["_media_host_retire"] = report
+                if not self.__dict__.get("_media_host_retire_waiter"):
+                    self.__dict__["_media_host_retire_waiter"] = True
+                    threading.Thread(target=self._retire_media_host_when_idle, args=(reason,),
+                                     name="media-host-retire", daemon=True).start()
+                return report
+            cores: List[Any] = []
+            for core in (getattr(host, "_llm", None), getattr(self, "_capability_residency_core", None)):
+                if core is not None and all(core is not c for c in cores):
+                    cores.append(core)
+            unloads: List[Dict[str, Any]] = []
+            for core in cores:
+                for facade_name in ("vision", "voice", "audio", "music"):
+                    try:
+                        facade = getattr(core, facade_name, None)
+                        # Every model the capability HOLDS (`list_loaded_models`: a generation's too),
+                        # not only the ones a residency call pinned (`list_resident_models`).
+                        lister = getattr(facade, "list_loaded_models", None) or getattr(facade, "list_resident_models", None)
+                        unloader = getattr(facade, "unload_resident_model", None)
+                        if not callable(lister) or not callable(unloader):
+                            continue
+                        records = list(lister({}) or [])
+                    except Exception as exc:  # noqa: BLE001 - a facade that cannot list holds nothing we know of
+                        logger.warning(f"{reason}: could not list the {facade_name} models of the media host: {exc}")
+                        continue
+                    for record in records:
+                        if not isinstance(record, dict) or record.get("resident") is False or record.get("loaded") is False:
+                            continue
+                        selector = {k: record.get(k) for k in ("task", "provider", "model", "load_id") if record.get(k)}
+                        try:
+                            answer = unloader(selector)
+                        except Exception as exc:  # noqa: BLE001 - an unload that raised did not unload
+                            answer = {"error": {"code": "unload_failed", "message": f"{type(exc).__name__}: {exc}"}}
+                        unloaded, ok, why, message = _capability_unload_outcome(answer)
+                        unloads.append({"capability": facade_name, "model": record.get("model"), "unloaded": unloaded,
+                                        "ok": ok, "reason": why, "error": message})
+                        if unloaded or why == "not_loaded":
+                            logger.info(f"{reason}: unloaded {facade_name} model {record.get('model')}")
+                        else:
+                            logger.warning(
+                                f"{reason}: {facade_name} model {record.get('model')} NOT unloaded ({why}"
+                                f"{': ' + message if message else ''}); the media host is kept"
+                            )
+            blocked = [u for u in unloads if not (u["unloaded"] or u["reason"] == "not_loaded")]
+            if blocked:
+                deferred = all(u["reason"] == "in_use" for u in blocked)
+                report = {"retired": False, "deferred": deferred, "refused": not deferred, "reason": reason,
+                          "since": time.time(), "unloads": unloads}
+                self.__dict__["_media_host_retire"] = report
+                if deferred and not self.__dict__.get("_media_host_retire_waiter"):
+                    self.__dict__["_media_host_retire_waiter"] = True
+                    threading.Thread(target=self._retire_media_host_when_idle, args=(reason,),
+                                     name="media-host-retire", daemon=True).start()
+                return report
+            self.__dict__.pop("_media_host", None)
+            self._capability_residency_core = None
+            report = {"retired": True, "deferred": False, "refused": False, "reason": reason, "unloads": unloads}
+            self.__dict__["_media_host_retire"] = report
+            return report
+
+    @contextmanager
+    def _using_media_host(self):
+        """The media host for one media request, counted as in use while the request runs.
+        Taking it and retiring it are mutually exclusive (`_media_host_use_lock`): a request
+        either took the host before a retire (the retire sees it in use and defers) or after
+        (it gets the new host); never a host dropped under a request that then reloads a model
+        in it, unlisted."""
+        use_lock = self.__dict__.setdefault("_media_host_use_lock", threading.Lock())
+        with use_lock:
+            client = self._media_host_client()
+            users = self.__dict__.setdefault("_media_host_users", {})
+            users[id(client)] = users.get(id(client), 0) + 1
+        try:
+            yield client
+        finally:
+            with use_lock:
+                users[id(client)] -= 1
+                if users[id(client)] <= 0:
+                    users.pop(id(client), None)
+
+    def _retire_media_host_when_idle(self, reason: str) -> None:
+        """The deferred retire: retried until the generations holding its models end."""
+        try:
+            while True:
+                time.sleep(0.5)
+                report = self._retire_media_host(reason)
+                if report.get("retired") or not report.get("deferred"):
+                    return
+        except Exception as exc:  # noqa: BLE001 - the diagnostics must say it failed
+            self.__dict__["_media_host_retire"] = {"retired": False, "deferred": False, "refused": True,
+                                                    "reason": reason, "error": f"{type(exc).__name__}: {exc}"}
+            logger.warning(f"{reason}: the deferred media host retire failed: {exc}")
+        finally:
+            self.__dict__["_media_host_retire_waiter"] = False
+
+    def set_capability_defaults(self, capability_defaults: Optional[Any]) -> "DefaultsChange":
         """Refresh the non-text capability routes (image/voice/music/...) in place.
 
         Same reason as `set_default_provider_model`: these routes are the
         operator's console defaults and must not be frozen at host construction.
+        Answers a `DefaultsChange` (true when something changed).
         """
         return self.set_default_provider_model(
             provider=getattr(self, "_default_provider", None),
@@ -11368,6 +11689,9 @@ class MultiLocalAbstractCoreLLMClient:
             ],
             # Loads the fit check refused (core ADR 0010): sentence, numbers, suggestions.
             "refusals": [dict(r) for r in list(self.__dict__.get("_residency_refusals", []) or [])],
+            # The last retire of the media host (a capability setting changed): `retired`, or kept
+            # because a model it holds is generating (`deferred`) or could not be unloaded (`refused`).
+            "media_host_retire": dict(self.__dict__.get("_media_host_retire") or {}) or None,
         }
 
     def set_provider_endpoint_profile_resolver(self, resolver: Any) -> None:
@@ -12130,10 +12454,10 @@ class MultiLocalAbstractCoreLLMClient:
             # Image / video / voice / music / transcription / decision only: never build (or
             # load) the text model for it; the capability host runs the same capability
             # plugins (a decision: core's decision pool, from the resolved spec's route).
-            client = self._media_host_client()
-            result = client.generate(
-                prompt=prompt, messages=messages, system_prompt=system_prompt, tools=tools, media=media, params=params,
-            )
+            with self._using_media_host() as client:
+                result = client.generate(
+                    prompt=prompt, messages=messages, system_prompt=system_prompt, tools=tools, media=media, params=params,
+                )
             return _stamp_effective_route(result, requested_provider=provider, requested_model=model, client=client)
 
         client = self._get_client(provider_str, model_str, llm_kwargs_override=llm_kwargs_override or None)
@@ -12177,8 +12501,8 @@ class MultiLocalAbstractCoreLLMClient:
             llm_kwargs_override["api_key"] = provider_api_key
 
         # Streaming speech never needs the text model: the capability host's voice plugin.
-        client = self._media_host_client()
-        return client.stream_tts(text=text, output=output, params=stream_params)
+        with self._using_media_host() as client:
+            return client.stream_tts(text=text, output=output, params=stream_params)
 
     # CATALOG QUERIES NEVER GO THROUGH A LOADED CLIENT (defect 2026-09-22).
     # They used to be routed via the DEFAULT pooled client, so the moment the
@@ -12395,6 +12719,23 @@ class MultiLocalAbstractCoreLLMClient:
             base_url=base_url,
             provider_api_key=provider_api_key,
             provider=provider,
+        )
+
+    def resolve_capability_selection(
+        self,
+        capability: str,
+        *,
+        provider: Any = None,
+        model: Any = None,
+        route_backend: Any = None,
+        route_model: Any = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """See `discovery_queries.local_resolve_capability_selection`."""
+        from .discovery_queries import local_resolve_capability_selection
+
+        return local_resolve_capability_selection(
+            capability, provider=provider, model=model, route_backend=route_backend, route_model=route_model
         )
 
     def list_vision_provider_models(
@@ -13800,6 +14141,29 @@ def _remote_request_refusal(exc: BaseException) -> Optional[RemoteRequestRefused
     )
 
 
+def _remote_listing_failure_details(message: str, part: Dict[str, Any], *, capability: str) -> Dict[str, Any]:
+    """The typed failure record (`capability_failures.capability_failure_details`) of a
+    discovery route that failed (`part`: `_discovery_error_payload`): `request_refused` when
+    the server's error body carries the refusal contract, else `generation_failed`."""
+    from .capability_failures import capability_failure_details
+
+    body = part.get("upstream_error")
+    error = body.get("error") if isinstance(body, dict) else None
+    if isinstance(error, dict) and error.get("request_refused") is True:
+        named_by, source = error.get("named_by"), error.get("named_by_source")
+        exc: BaseException = RemoteRequestRefused(
+            str(error.get("message") or message),
+            named_by=named_by if isinstance(named_by, str) and named_by.strip() else None,
+            named_by_source=source if isinstance(source, str) and source.strip() else None,
+            status_code=part.get("status_code") if isinstance(part.get("status_code"), int) else None,
+        )
+    else:
+        exc = RuntimeError(message)
+    out = capability_failure_details(exc)
+    out["capability"] = capability
+    return out
+
+
 # AbstractCore server's music result headers (`server/audio_endpoints.py`): printable ASCII,
 # anything else percent-encoded; the metadata is compact JSON, absent when over 4 KiB.
 _MUSIC_BACKEND_HEADER = "x-abstractcore-music-backend"
@@ -14494,6 +14858,13 @@ class RemoteAbstractCoreLLMClient:
             model_keys=("models_by_provider", "stt_models_by_provider"),
         )
 
+    def _server_capabilities(self, *, timeout_s: Optional[float] = None) -> Dict[str, Any]:
+        """The server's `GET /v1/capabilities` (its registered capability backends).
+
+        Sent without a caller provider key: the server hands such a key to the one provider a
+        request names, and this request names none (it would answer 400)."""
+        return self._discovery_get("/capabilities", source="abstractcore.remote", timeout_s=timeout_s)
+
     def list_music_providers(
         self,
         *,
@@ -14502,25 +14873,71 @@ class RemoteAbstractCoreLLMClient:
         provider_api_key: Optional[str] = None,
         **kwargs: Any,
     ) -> Dict[str, Any]:
-        from .discovery_queries import _dedupe_strings, _music_provider_id
+        """The local answer's fields, from three server routes: `providers` (usable now) from
+        `/v1/audio/music/providers`, `provider_details` (every provider, usable or not) and
+        `declared_models` from `/v1/audio/music/provider-details`, `registered_backends` from
+        `/v1/capabilities`. A route that fails makes the answer `available: false` with its
+        error; what the other routes returned is kept."""
+        from .discovery_queries import (
+            _dedupe_strings,
+            _music_declared_model_rows,
+            _music_provider_id,
+            _registered_backend_rows,
+            _server_declarations,
+        )
 
         call_kwargs = dict(kwargs)
         provider_api_key = provider_api_key or _pop_provider_api_key(call_kwargs)
         task_value = str(task or "").strip() or "text_to_music"
+        timeout_s = call_kwargs.get("timeout_s")
+        query = {"task": task_value, "base_url": base_url}
         payload = self._discovery_get(
             "/audio/music/providers",
             source="abstractmusic.remote",
-            query={"task": task_value, "base_url": base_url},
+            query=query,
             provider_api_key=provider_api_key,
-            timeout_s=call_kwargs.get("timeout_s"),
+            timeout_s=timeout_s,
         )
-        details = [dict(item) for item in list(payload.get("providers") or []) if isinstance(item, dict)]
-        providers = _dedupe_strings([_music_provider_id(item) for item in details if _music_provider_id(item)])
+        details_payload = self._discovery_get(
+            "/audio/music/provider-details",
+            source="abstractmusic.remote",
+            query=query,
+            provider_api_key=provider_api_key,
+            timeout_s=timeout_s,
+        )
+        capabilities = self._server_capabilities(timeout_s=timeout_s)
+        usable = [dict(item) for item in list(payload.get("providers") or []) if isinstance(item, dict)]
+        providers = _dedupe_strings([_music_provider_id(item) for item in usable if _music_provider_id(item)])
+        details = [dict(item) for item in list(details_payload.get("provider_details") or []) if isinstance(item, dict)]
         payload = dict(payload)
         payload["task"] = task_value
         payload["providers"] = providers
         payload["available_providers"] = providers
         payload["provider_details"] = details
+        # The server's declarations (`GET /v1/capabilities` `declared_models`, newer servers), else
+        # the models its plugins list (`declared: null`).
+        declarations = _server_declarations(capabilities, "music")
+        payload["registered_backends"] = _registered_backend_rows(capabilities.get("backends"), "music")
+        payload["declared_models"] = _music_declared_model_rows(
+            details,
+            registered=payload["registered_backends"] if declarations is not None else None,
+            declarations=declarations,
+        )
+        errors = [
+            f"{route}: {part.get('error')}"
+            for route, part in (
+                ("GET /v1/audio/music/providers", payload),
+                ("GET /v1/audio/music/provider-details", details_payload),
+                ("GET /v1/capabilities", capabilities),
+            )
+            if part.get("available") is False
+        ]
+        payload["error_details"] = None
+        if errors:
+            payload["available"] = False
+            payload["error"] = "; ".join(errors)
+            failed = next(part for part in (payload, details_payload, capabilities) if part.get("available") is False)
+            payload["error_details"] = _remote_listing_failure_details(payload["error"], failed, capability="music")
         return payload
 
     def list_music_models(
@@ -14532,43 +14949,113 @@ class RemoteAbstractCoreLLMClient:
         provider: Optional[str] = None,
         **kwargs: Any,
     ) -> Dict[str, Any]:
+        """The local answer's fields. A `provider` is resolved against the server's
+        registered backends (`/v1/capabilities`) by AbstractCore's own rule
+        (`discovery_queries.remote_resolve_capability_selection`): `backend_id` is the backend
+        it selects, and a name that selects none is the same typed refusal as locally (the
+        server's `/v1/audio/music/models` answers an empty list for it)."""
         from .discovery_queries import (
-            _dedupe_strings,
-            _music_model_provider,
-            _music_models_by_provider,
-            _music_record_matches_selector,
-            _provider_models_from_mapping,
+            _music_declared_model_rows,
+            _music_listed_records,
+            _music_models_payload,
+            _registered_backend_rows,
+            _server_declarations,
+            _with_status,
+            remote_resolve_capability_selection,
         )
 
         call_kwargs = dict(kwargs)
         provider_api_key = provider_api_key or _pop_provider_api_key(call_kwargs)
         task_value = str(task or "").strip() or "text_to_music"
+        timeout_s = call_kwargs.get("timeout_s")
+        provider_value = str(provider or "").strip()
+        capabilities = self._server_capabilities(timeout_s=timeout_s)
+        registered = _registered_backend_rows(capabilities.get("backends"), "music")
+        backend_id: Optional[str] = None
+        if provider_value:
+            selection = remote_resolve_capability_selection(
+                "music", provider=provider_value, capabilities_payload=capabilities, server=self._server_base_url
+            )
+            if selection.get("available") is False:
+                failed = _music_models_payload(task_value, provider_value, None, registered, [])
+                for key in ("available", "error", "error_details", "status_code", "upstream_error"):
+                    if key in selection:
+                        failed[key] = selection[key]
+                return _with_status(
+                    failed, source="abstractmusic.remote", available=False, error=failed.get("error")
+                )
+            backend_id = selection.get("backend_id")
         payload = self._discovery_get(
             "/audio/music/models",
             source="abstractmusic.remote",
             query={"task": task_value, "provider": provider, "base_url": base_url},
             provider_api_key=provider_api_key,
-            timeout_s=call_kwargs.get("timeout_s"),
+            timeout_s=timeout_s,
         )
-        models = [dict(item) for item in list(payload.get("models") or []) if isinstance(item, dict)]
-        provider_value = str(provider or "").strip()
-        if provider_value:
-            # The server resolved the selector (a name it does not register is its 400);
-            # a full id and a short name select the same records here.
-            models = [item for item in models if _music_record_matches_selector(item, provider_value)]
-        models_by_provider = _music_models_by_provider(models)
-        providers = _dedupe_strings(
-            [_music_model_provider(item) for item in models if _music_model_provider(item)]
+        out = dict(payload)
+        out.update(_music_models_payload(task_value, provider_value, backend_id, registered, payload.get("models")))
+        # One discovery round on the server, as before (its `provider-details` would probe its
+        # remote services again). Its declarations come with `GET /v1/capabilities` (newer
+        # servers): the rows are built from them as locally; a server that does not give them
+        # answers `None` (not given through this connection), never an empty list that reads as
+        # "no models".
+        declarations = _server_declarations(capabilities, "music")
+        out["declared_models"] = (
+            _music_declared_model_rows(
+                [],
+                registered=registered,
+                declarations=declarations,
+                usable=out["models"],
+                listed=_music_listed_records(payload.get("models"), backend_id),
+                backend_id=backend_id,
+            )
+            if declarations is not None
+            else None
         )
-        payload = dict(payload)
-        payload["task"] = task_value
-        payload["provider"] = provider_value or None
-        payload["models"] = models
-        payload["providers"] = providers
-        payload["available_providers"] = providers
-        payload["models_by_provider"] = models_by_provider
-        payload["provider_models"] = _provider_models_from_mapping(models_by_provider)
-        return payload
+        if payload.get("available") is False:
+            out["error_details"] = _remote_listing_failure_details(str(payload.get("error") or ""), payload, capability="music")
+        elif capabilities.get("available") is False:
+            # No provider named: the models are listed; only `registered_backends` is missing.
+            out["available"] = False
+            out["error"] = f"GET /v1/capabilities: {capabilities.get('error')}"
+            out["error_details"] = _remote_listing_failure_details(out["error"], capabilities, capability="music")
+        return out
+
+    def resolve_capability_selection(
+        self,
+        capability: str,
+        *,
+        provider: Any = None,
+        model: Any = None,
+        route_backend: Any = None,
+        route_model: Any = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """The server's own answer (`GET /v1/capabilities/{capability}/selection`, which asks its
+        registry's `select`: a model name resolves too). A server without that route (404:
+        AbstractCore 2.42.0) is answered from its registered backends
+        (`discovery_queries.remote_resolve_capability_selection`: a backend name resolves, a
+        model gives `available: false`, `supported: false`)."""
+        from .discovery_queries import _selection_names, remote_resolve_capability_selection, remote_selection_answer
+
+        timeout_s = dict(kwargs).get("timeout_s")
+        cap, names = _selection_names(
+            capability, provider=provider, model=model, route_backend=route_backend, route_model=route_model
+        )
+        answer = self._discovery_get(
+            f"/capabilities/{quote(cap, safe='')}/selection",
+            source="abstractcore.remote",
+            query=names,
+            timeout_s=timeout_s,
+        )
+        if answer.get("available") is False and answer.get("status_code") == 404:
+            return remote_resolve_capability_selection(
+                cap,
+                **names,
+                capabilities_payload=self._server_capabilities(timeout_s=timeout_s),
+                server=self._server_base_url,
+            )
+        return remote_selection_answer(cap, names, answer, server=self._server_base_url)
 
     def list_vision_provider_models(
         self,

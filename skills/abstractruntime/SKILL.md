@@ -4,7 +4,7 @@ description: Operate AbstractRuntime through durable Python workflows, effect re
 license: MIT
 compatibility: Python 3.10+. Model execution needs a configured AbstractCore provider or server; local engines need the apple or gpu install profile. This skill uses the Python API rather than a Gateway HTTP API.
 metadata:
-  package-version: "0.23.0"
+  package-version: "0.24.0"
 ---
 
 # AbstractRuntime
@@ -22,7 +22,7 @@ folder when state must survive a restart.
 Install the version this skill describes (or newer):
 
 ```bash
-python -m pip install "abstractruntime>=0.23.0"
+python -m pip install "abstractruntime>=0.24.0"
 ```
 
 The base profile includes remote-light AbstractCore integration and the MCP
@@ -255,7 +255,7 @@ the same as duplicate weights.
 
 ## When things fail
 
-- **Music (and other capability) requests name what they want**: `output={"modality": "music", "provider": <backend, full id or short name>, "model": <model>, ...}` through the `LLM_CALL` effect or `get_abstractcore_run_facade(rt).generate_music(...)`; a model named alone selects the backend that declares it. Discovery (`list_music_providers`, `list_music_models`) lists what AbstractCore registers, with `declared_models` and which are downloaded. A failed run carries `error_details`: `failure_kind` is `request_refused` (change the request or the setting named by `named_by`; it was tried once and must not be retried) or `generation_failed`. The stored item's `backend_id` and `model` say what ran.
+- **Music (and other capability) requests name what they want**: `output={"modality": "music", "provider": <backend, full id or short name>, "model": <model>, ...}` through the `LLM_CALL` effect or `get_abstractcore_run_facade(rt).generate_music(...)`; a model named alone selects the backend that declares it. Discovery (`list_music_providers`, `list_music_models`) lists what AbstractCore registers: `models` hold only what can run now, and `declared_models` rows (one per model of the listed task) say `usable`, `downloaded` and the `download` plan with its size (`config_facade.start_model_download_job(provider, artifact)` runs it). `get_abstractcore_discovery_facade(rt).resolve_capability_selection("music", provider=, model=)` says what names select, or the typed refusal, without building a backend. A failed run carries `error_details`: `failure_kind` is `request_refused` (change the request or the setting named by `named_by`; it was tried once and must not be retried) or `generation_failed`. The stored item's `backend_id` and `model` say what ran.
 - **Import/version mismatch:** verify in the same Python interpreter, then reinstall the matching checkout/profile.
 - **Waiting indefinitely:** inspect `state.waiting.reason` and its key; answer a user/tool wait or arrange the event/scheduler it requests.
 - **`StaleResumeError`:** reload state; another caller already consumed the wait. Do not replay the approval blindly.

@@ -460,7 +460,11 @@ def test_generate_music_node_preserves_false_structure_prompt_bool() -> None:
     assert output["structure_prompt"] is False
 
 
-def test_generate_music_legacy_provider_model_are_not_media_fallbacks() -> None:
+def test_generate_music_legacy_provider_model_are_the_music_backend_and_model() -> None:
+    """`provider` / `model` in a saved node's own config are the music backend and model under
+    their older names: AbstractFlow's editor reads them so since its first `generate_music` node
+    (0.3.13), so they are sent as the music `provider` / `model` (0.23.0 dropped them, and the
+    default backend ran instead of the named one)."""
     plan = _plan_for_node(
         "generate_music",
         {
@@ -473,10 +477,8 @@ def test_generate_music_legacy_provider_model_are_not_media_fallbacks() -> None:
     assert plan.effect is not None
     payload = dict(plan.effect.payload or {})
     output = dict(payload.get("output") or {})
-    assert "provider" not in payload
-    assert "model" not in payload
-    assert "provider" not in output
-    assert "model" not in output
+    assert "provider" not in payload and "model" not in payload  # never the run's text model
+    assert output["provider"] == "acemusic" and output["model"] == "ace-step"
 
 
 def test_generate_music_does_not_treat_runtime_provider_input_as_music_provider() -> None:

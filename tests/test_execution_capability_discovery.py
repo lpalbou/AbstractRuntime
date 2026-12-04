@@ -128,8 +128,8 @@ def test_pool_refresh_distinguishes_inherit_from_authoritative_empty_scope(monke
     # A capability-only refresh hands the scope to the pooled provider IN
     # PLACE (no rebuild of the text model, Linux test server 2026-10-29).
     provider = client._clients[("mlx", "test")]._llm
-    assert client.set_capability_defaults({}) is True
+    assert bool(client.set_capability_defaults({})) is True
     assert provider._abstractcore_capability_defaults == {}, "authoritative empty scope"
-    assert client.set_capability_defaults(None) is True
+    assert bool(client.set_capability_defaults(None)) is True
     assert provider._abstractcore_capability_defaults is None, "back to inheriting the config file"
     assert len(captures) == 1, "the text model was rebuilt for a capability-only change"

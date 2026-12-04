@@ -342,6 +342,28 @@ class _RecordingRequestSender:
                     ]
                 }
             )
+        if url == "http://core.test/v1/audio/music/provider-details?task=text_to_music&base_url=http%3A%2F%2Fprovider.test%2Fv1":
+            return _HttpResponse(
+                {
+                    "provider_details": [
+                        {"provider_id": "acemusic", "backend_id": "acemusic", "usable": True, "remote": True,
+                         "metadata": {"models": ["ace-step"]}},
+                        {"provider_id": "suno", "backend_id": "suno", "usable": False, "remote": False,
+                         "metadata": {"models": ["suno-v1"], "cached_models": []}},
+                    ]
+                }
+            )
+        if url == "http://core.test/v1/capabilities":
+            return _HttpResponse(
+                {
+                    "ok": True,
+                    "backends": [
+                        {"capability": "music", "backend_id": "acemusic", "priority": 5},
+                        {"capability": "music", "backend_id": "suno", "priority": 1},
+                        {"capability": "voice", "backend_id": "abstractvoice:default", "priority": 0},
+                    ],
+                }
+            )
         if url == "http://core.test/v1/audio/music/models?task=text_to_music&provider=acemusic&base_url=http%3A%2F%2Fprovider.test%2Fv1":
             return _HttpResponse(
                 {
@@ -938,9 +960,13 @@ def test_local_discovery_methods_shape_snapshot_responses(monkeypatch) -> None:
             assert capability == "music"
             return [CapabilityBackendInfo(capability="music", backend_id="acemusic", priority=0)]
 
-        def resolve_backend_id(self, capability: str, selector: Any) -> str:
+        def resolve_backend_id(self, capability: str, selector: Any, **_kwargs: Any) -> str:
             assert capability == "music" and selector == "acemusic"
             return "acemusic"
+
+        def declared_models(self, capability: str) -> Dict[str, Dict[str, Any]]:
+            assert capability == "music"
+            return {"acemusic": {"models": ["ace-step", "ace-pro"], "remote": True}}
 
     monkeypatch.setattr(
         "abstractruntime.integrations.abstractcore.discovery_queries._runtime_capability_registry",
@@ -1371,7 +1397,22 @@ def test_remote_discovery_methods_proxy_core_catalogs_and_normalize_shapes(monke
     assert stt["models"] == ["whisper-1"]
     assert music_providers["providers"] == ["acemusic", "suno"]
     assert music_providers["available_providers"] == ["acemusic", "suno"]
+    # The local answer's fields, from the server's provider-details and capabilities routes.
+    assert [r["provider_id"] for r in music_providers["provider_details"]] == ["acemusic", "suno"]
+    # The server reports no model declarations: the rows are the models its plugins list.
+    assert music_providers["declared_models"] == [
+        {"backend_id": "acemusic", "provider_id": "acemusic", "model_id": "ace-step", "remote": True, "downloaded": None, "declared": None, "download": None},
+        {"backend_id": "suno", "provider_id": "suno", "model_id": "suno-v1", "remote": False, "downloaded": False, "declared": None, "download": None},
+    ]
+    assert [(r["backend_id"], r["name"]) for r in music_providers["registered_backends"]] == [
+        ("acemusic", "acemusic"),
+        ("suno", "suno"),
+    ]
+    assert music_providers["available"] is True and music_providers["error_details"] is None
     assert music_models["providers"] == ["acemusic"]
+    assert music_models["backend_id"] == "acemusic"
+    # One server discovery round: the declared rows are not given through this connection.
+    assert music_models["declared_models"] is None
     assert music_models["models_by_provider"] == {"acemusic": ["ace-step", "ace-pro"]}
     assert vision["providers"] == ["mflux"]
     assert vision["models"] == []
@@ -1438,6 +1479,15 @@ def test_remote_discovery_methods_proxy_core_catalogs_and_normalize_shapes(monke
             "headers": {"X-Test": "1", "X-AbstractCore-Provider-API-Key": "secret"},
             "timeout": 12.0,
         },
+        {
+            "method": "GET",
+            "url": "http://core.test/v1/audio/music/provider-details?task=text_to_music&base_url=http%3A%2F%2Fprovider.test%2Fv1",
+            "headers": {"X-Test": "1", "X-AbstractCore-Provider-API-Key": "secret"},
+            "timeout": 12.0,
+        },
+        # The server's registered backends: no caller key (the request names no provider).
+        {"method": "GET", "url": "http://core.test/v1/capabilities", "headers": {"X-Test": "1"}, "timeout": 12.0},
+        {"method": "GET", "url": "http://core.test/v1/capabilities", "headers": {"X-Test": "1"}, "timeout": 12.0},
         {
             "method": "GET",
             "url": "http://core.test/v1/audio/music/models?task=text_to_music&provider=acemusic&base_url=http%3A%2F%2Fprovider.test%2Fv1",

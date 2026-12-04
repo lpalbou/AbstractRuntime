@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from .logging import get_logger
 
@@ -234,22 +234,45 @@ def _music_record_matches_selector(item: Any, selector: Any) -> bool:
     return wanted in {normalize_backend_selector(item.get(key)) for key in ("backend_id", "provider_id", "provider")}
 
 
-def _music_registered_backends(registry: Any) -> list[Dict[str, Any]]:
-    """Every music backend the AbstractCore registry holds (no backend is instantiated).
-
-    This is what makes a backend a plugin adds visible to a host with no change here:
-    the registry is the list. Each row: `backend_id`, `name` (the short name a request may
-    use as `provider`), `priority`, and the plugin's description/hints when it gave them.
+def _registered_backend_rows(infos: Any, capability: str) -> list[Dict[str, Any]]:
+    """One row per registered backend of `capability`, from AbstractCore backend records
+    (`CapabilityBackendInfo.to_dict()`, as the registry gives them locally and the server's
+    `GET /v1/capabilities` returns them): `backend_id`, `name` (the short name a request
+    may use as `provider`), `priority`, and the plugin's description/hints when it gave them.
     """
     rows: list[Dict[str, Any]] = []
-    for info in registry.list_backend_infos("music"):
-        row = dict(info.to_dict())
+    for info in list(infos or []):
+        row = dict(info.to_dict()) if callable(getattr(info, "to_dict", None)) else dict(info) if isinstance(info, dict) else {}
+        if str(row.get("capability") or capability).strip() != capability:
+            continue
         backend_id = str(row.get("backend_id") or "").strip()
         if not backend_id:
             continue
         row["name"] = backend_id.rsplit(":", 1)[-1]
         rows.append(row)
     return rows
+
+
+def _music_registered_backends(registry: Any) -> list[Dict[str, Any]]:
+    """Every music backend the AbstractCore registry holds (no backend is instantiated).
+
+    This is what makes a backend a plugin adds visible to a host with no change here:
+    the registry is the list (`_registered_backend_rows`).
+    """
+    return _registered_backend_rows(registry.list_backend_infos("music"), "music")
+
+
+def _failed_listing(payload: Dict[str, Any], *, source: str, exc: BaseException) -> Dict[str, Any]:
+    """A listing or selection answer that failed: `available: false`, `error` (the sentence
+    from below, unchanged) and `error_details`, the same typed record a failed run carries
+    (`capability_failures.capability_failure_details`: `failure_kind` `request_refused`
+    when the names the caller gave select nothing, else `generation_failed`; `named_by`,
+    `named_by_source`, `message`, `exception`, `details`)."""
+    from .capability_failures import capability_failure_details
+
+    out = _with_status(payload, source=source, available=False, error=str(exc))
+    out["error_details"] = capability_failure_details(exc)
+    return out
 
 
 def _music_models_by_provider(models: list[Dict[str, Any]]) -> Dict[str, list[str]]:
@@ -786,14 +809,17 @@ def _runtime_capability_registry(
     music_api_key: Optional[str] = None,
     voice_store_dir: Optional[str] = None,
     voice_library_dirs: Optional[list] = None,
+    host_preferences: bool = True,
 ) -> Any:
+    """The capability registry discovery reads. `host_preferences=False`: none of the
+    preferences below (selection answers for a request's own names)."""
     from abstractcore.capabilities import CapabilityRegistry
 
     preferred_backends: Dict[str, str] = {}
     # No music preference from the environment: discovery lists every music backend the
     # registry holds, and a request names its backend itself (`provider`). Voice, audio and
     # vision still read `ABSTRACTCORE_<CAPABILITY>_BACKEND` here (same defect, not music's lane).
-    for capability in ("voice", "audio", "vision"):
+    for capability in ("voice", "audio", "vision") if host_preferences else ():
         value = _env_first(f"ABSTRACTCORE_{capability.upper()}_BACKEND")
         if value:
             preferred_backends[capability] = value
@@ -1461,15 +1487,15 @@ def local_list_music_providers(
 ) -> Dict[str, Any]:
     """Every music provider the registered backends know, with the models each declares.
 
-    - `providers` / `available_providers`: the provider ids usable on this machine now
-      (AbstractCore `music.available_providers`).
+    - `providers` / `available_providers`: the provider ids with a model that can run on this
+      machine now (`music.list_models` records whose `metadata.usable` is true).
     - `provider_details`: EVERY provider record, usable or not (AbstractCore
       `music.provider_details`, which asks every registered backend group): the plugin's
       record as given -- `usable`, `metadata.models` (every model the provider declares,
       downloaded or not), `metadata.cached_models` (those on this machine), `metadata.reason`.
-    - `declared_models`: the same models flattened, one row each: `backend_id`,
-      `provider_id`, `model_id`, `remote`, `downloaded` (True / False for a local model
-      when the record lists `cached_models`; None for a remote service or when unknown).
+    - `declared_models`: one row per model a registered backend DECLARES to AbstractCore's
+      registry (`CapabilityRegistry.declared_models`: what a request's `model` selects),
+      downloaded or not (`_music_declared_model_rows`).
     - `registered_backends`: every registered music backend id with its short name.
 
     None of these comes from a list kept here.
@@ -1482,11 +1508,15 @@ def local_list_music_providers(
             music_api_key=provider_api_key,
         )
         registered = _music_registered_backends(registry)
+        declarations = registry.declared_models("music")
         music = registry.music
-        usable = [dict(item) for item in list(music.available_providers(task=task_value) or []) if isinstance(item, dict)]
+        # Two discovery rounds, as before (`available_providers` was the first): the model
+        # records say which models can run now (each row's `usable`), and the providers that
+        # have one are the usable providers.
+        listed = [dict(item) for item in list(music.list_models(task=task_value) or []) if isinstance(item, dict)]
         details = [dict(item) for item in list(music.provider_details(task=task_value) or []) if isinstance(item, dict)]
     except Exception as exc:
-        return _with_status(
+        return _failed_listing(
             {
                 "task": task_value,
                 "providers": [],
@@ -1496,19 +1526,22 @@ def local_list_music_providers(
                 "registered_backends": registered,
             },
             source="abstractmusic.local",
-            available=False,
-            error=str(exc),
+            exc=exc,
         )
 
-    providers = _dedupe_strings([_music_provider_id(item) for item in usable if _music_provider_id(item)])
+    usable = [item for item in listed if _record_usable(item)]
+    providers = _dedupe_strings([_music_model_provider(item) for item in usable if _music_model_provider(item)])
     return _with_status(
         {
             "task": task_value,
             "providers": providers,
             "available_providers": providers,
             "provider_details": details,
-            "declared_models": _music_declared_models(details),
+            "declared_models": _music_declared_model_rows(
+                details, registered=registered, declarations=declarations, usable=usable, listed=listed
+            ),
             "registered_backends": registered,
+            "error_details": None,
         },
         source="abstractmusic.local",
         available=bool(providers or details),
@@ -1516,30 +1549,195 @@ def local_list_music_providers(
     )
 
 
-def _music_declared_models(details: list[Dict[str, Any]]) -> list[Dict[str, Any]]:
-    """One row per model a provider record declares (`metadata.models`), with whether its
-    weights are on this machine (`metadata.cached_models`, the plugin's own judgement)."""
-    rows: list[Dict[str, Any]] = []
+def _declared_download(entry: Any, model_key: Any) -> Optional[Dict[str, Any]]:
+    """THE reader of a declared download plan: what an explicit download of a model fetches, as
+    its backend's declaration states it (AbstractCore's `CapabilityRegistry.declared_models`
+    entry, local, or the server's `GET /v1/capabilities` `declared_models` entry:
+    `downloads[model_id]`), as a row shows it: `repo_id`, `allow_patterns` (null: the whole
+    repository), `revision`, `size_bytes` (null when not stated) and `requires` (what it needs
+    besides; null when nothing). Null when the declaration states no download for the model
+    (and from an AbstractCore server before 2.43.0, whose declarations have no `downloads`)."""
+    from abstractcore.capabilities.backend_selectors import normalize_model_id
+
+    downloads = entry.get("downloads") if isinstance(entry, dict) else None
+    if not isinstance(downloads, dict):
+        return None
+    plan = next((p for m, p in downloads.items() if normalize_model_id(m) == model_key), None)
+    if not isinstance(plan, dict) or not plan.get("repo_id"):
+        return None
+    patterns, requires = plan.get("allow_patterns"), plan.get("requires")
+    return {
+        "repo_id": plan.get("repo_id"),
+        "allow_patterns": list(patterns) if patterns else None,
+        "revision": plan.get("revision"),
+        "size_bytes": plan.get("size_bytes") if isinstance(plan.get("size_bytes"), int) else None,
+        "requires": list(requires) if requires else None,
+    }
+
+
+def _record_flag(record: Dict[str, Any], name: str) -> Optional[bool]:
+    """A model record's `usable` / `cached` flag: AbstractCore's first-class field of the record,
+    else (an AbstractCore server before 2.43.0, which does not lift it) the plugin's `metadata` as AbstractCore
+    keeps it (`raw_metadata`); None when the record states neither."""
+    value = record.get(name)
+    if isinstance(value, bool):
+        return value
+    meta = record.get("raw_metadata") if isinstance(record.get("raw_metadata"), dict) else record.get("metadata")
+    value = meta.get(name) if isinstance(meta, dict) else None
+    return value if isinstance(value, bool) else None
+
+
+def _record_usable(record: Dict[str, Any]) -> bool:
+    """Whether a model record can run now (`_record_flag(record, "usable")`). A record without
+    the flag comes from a listing of runnable models only (AbstractMusic 0.2.2): usable."""
+    value = _record_flag(record, "usable")
+    return True if value is None else value
+
+
+def _music_declared_model_rows(
+    details: list[Dict[str, Any]],
+    *,
+    registered: Optional[list[Dict[str, Any]]] = None,
+    declarations: Optional[Dict[str, Dict[str, Any]]] = None,
+    usable: Optional[list[Dict[str, Any]]] = None,
+    listed: Optional[list[Dict[str, Any]]] = None,
+    backend_id: Optional[str] = None,
+) -> list[Dict[str, Any]]:
+    """One row per model a registered music backend runs FOR THE LISTED TASK, downloaded or
+    not: `backend_id`, `provider_id`, `model_id`, `remote`, `downloaded`, `declared`,
+    `download` (and `usable` when `usable` model records are given).
+
+    Which models are rows: the plugin's task listing is the authority. A backend whose listed
+    records carry the plugin's flags (at least one record has `usable`: the plugin lists every
+    model of the task, runnable or not) has exactly its listed models as rows, joined with its
+    declaration for `declared`, `remote` and `download`; a model it declares but does not list
+    for this task (a sound-effects model in a music listing) is not a row. A backend with no
+    flag-carrying record (AbstractMusic 0.2.2, or nothing listed for the task) has the rows
+    below, from its declaration.
+
+    - With `declarations` (AbstractCore's `CapabilityRegistry.declared_models`, locally):
+      every model each registered backend DECLARES (`declared: true`), which is what a
+      request's `model` selects; a backend that declares an empty list or nothing runs any
+      checkpoint it is given, and its rows are the models its plugin lists
+      (`metadata.models`, `declared: false`).
+    - Without (a remote AbstractCore server, which does not report declarations): the
+      models each provider record lists (`metadata.models`), `declared: null`.
+    - `downloaded`: the plugin's own verdict (`metadata.cached_models` of the backend's
+      provider record, or of its model records in `listed`): true / false for a local model,
+      null for a remote service or when the plugin gives none. With no verdict at all (a
+      plugin that lists only runnable models): true for a local model that can run now, else
+      null.
+    - `usable`: the model can run now (it is among `usable`, the records `_record_usable`
+      keeps); present when `usable` is given.
+    - `download`: what an explicit download of the model fetches, from the backend's
+      declaration (`_declared_download`), or null.
+    - `listed`: every model record a `list_models` round returned (usable or not): their
+      verdicts, and the models of a backend that runs any checkpoint.
+    - `backend_id`: only that backend's rows.
+    """
+    from abstractcore.capabilities.backend_selectors import normalize_model_id
+
+    records: Dict[str, Dict[str, Any]] = {}
     for record in details:
+        bid = str(record.get("backend_id") or "").strip()
+        if bid and bid not in records:
+            records[bid] = record
+    if declarations is not None:
+        backend_ids = [str(row.get("backend_id")) for row in registered or [] if row.get("backend_id")]
+        backend_ids += [bid for bid in declarations if bid not in backend_ids]
+    else:
+        backend_ids = list(records)
+    # The plugin's weight verdict carried on the runnable models' own records
+    # (`metadata.cached_models` of their provider, kept by AbstractCore as `raw_metadata`), so
+    # `list_music_models` gives true / false from its single discovery round when the plugin
+    # puts it there.
+    record_cached: Dict[str, set] = {}
+    record_flags: Dict[tuple, bool] = {}
+    listed_ids: Dict[str, list] = {}
+    task_listed: set = set()  # backends whose listing carries the plugin's flags
+    for item in [*(listed or []), *(usable or [])]:
+        if not isinstance(item, dict):
+            continue
+        meta = item.get("raw_metadata") if isinstance(item.get("raw_metadata"), dict) else item.get("metadata")
+        cached = meta.get("cached_models") if isinstance(meta, dict) else None
+        owner = str(item.get("backend_id") or "").strip().lower()
+        if owner and isinstance(cached, list):
+            record_cached.setdefault(owner, set()).update(normalize_model_id(m) for m in cached if isinstance(m, str))
+        model_id = _music_model_id(item)
+        if owner and model_id and model_id not in listed_ids.setdefault(owner, []):
+            listed_ids[owner].append(model_id)
+        cached_flag = _record_flag(item, "cached")
+        if owner and model_id and cached_flag is not None:
+            record_flags[(owner, normalize_model_id(model_id))] = cached_flag
+        if owner and _record_flag(item, "usable") is not None:
+            task_listed.add(owner)
+    usable_keys = None
+    if usable is not None:
+        # A model record names its backend by full id and/or short name (`backend_id`,
+        # `provider_id`, `provider`): either spelling joins it to its row.
+        usable_keys = {
+            (str(item.get(key) or "").strip().lower(), normalize_model_id(_music_model_id(item)))
+            for item in usable
+            if isinstance(item, dict)
+            for key in ("backend_id", "provider_id", "provider")
+            if str(item.get(key) or "").strip()
+        }
+    rows: list[Dict[str, Any]] = []
+    for bid in backend_ids:
+        if backend_id and bid != backend_id:
+            continue
+        record = records.get(bid) or {}
         meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+        plugin_listed = [m.strip() for m in list(meta.get("models") or []) if isinstance(m, str) and m.strip()]
+        if not plugin_listed:
+            plugin_listed = list(listed_ids.get(bid.lower()) or [])
+        declared: Optional[bool] = None
         remote = record.get("remote") if isinstance(record.get("remote"), bool) else None
+        models = plugin_listed
+        entry = (declarations or {}).get(bid) or {}
+        declared_keys = {normalize_model_id(m) for m in entry.get("models") or [] if isinstance(m, str)}
+        if declarations is not None:
+            if isinstance(entry.get("remote"), bool):
+                remote = entry["remote"]
+            declared = bool(entry.get("models"))
+            models = list(entry.get("models") or []) if declared else plugin_listed
+        if bid.lower() in task_listed:
+            # The plugin listed every model of this task: exactly those are rows.
+            models = list(listed_ids.get(bid.lower()) or [])
         cached = meta.get("cached_models")
-        cached_set = {str(m) for m in cached} if isinstance(cached, list) else None
-        for model in list(meta.get("models") or []):
-            if not (isinstance(model, str) and model.strip()):
-                continue
-            downloaded: Optional[bool] = None
-            if remote is not True and cached_set is not None:
-                downloaded = model in cached_set
-            rows.append(
-                {
-                    "backend_id": record.get("backend_id"),
-                    "provider_id": _music_provider_id(record) or None,
-                    "model_id": model,
-                    "remote": remote,
-                    "downloaded": downloaded,
-                }
+        cached_keys = {normalize_model_id(m) for m in cached if isinstance(m, str)} if isinstance(cached, list) else None
+        if cached_keys is None and bid.lower() in record_cached:
+            cached_keys = record_cached[bid.lower()]
+        provider_id = _music_provider_id(record) or bid.rsplit(":", 1)[-1]
+        for model in models:
+            key = normalize_model_id(model)
+            usable_now = (
+                (bid.lower(), key) in usable_keys or (provider_id.lower(), key) in usable_keys
+                if usable_keys is not None
+                else None
             )
+            downloaded: Optional[bool] = None
+            if remote is not True and (bid.lower(), key) in record_flags:
+                downloaded = record_flags[(bid.lower(), key)]  # the model record's own `cached`
+            elif remote is not True and cached_keys is not None:
+                downloaded = key in cached_keys
+            elif remote is not True and not record and usable_now:
+                # No verdict in this round (`list_music_models`, a plugin whose model records do
+                # not carry `cached_models`): a local model that can run now has its weights
+                # here; for the others this listing does not know.
+                downloaded = True
+            row: Dict[str, Any] = {
+                "backend_id": bid,
+                "provider_id": provider_id,
+                "model_id": model,
+                "remote": remote,
+                "downloaded": downloaded,
+                "declared": (key in declared_keys) if (declarations is not None and bid.lower() in task_listed) else declared,
+                "download": _declared_download(entry, key),
+            }
+            if usable_now is not None:
+                row["usable"] = usable_now
+            rows.append(row)
     return rows
 
 
@@ -1550,13 +1748,16 @@ def local_list_music_models(
     provider_api_key: Optional[str] = None,
     provider: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """The music models that can run now, optionally for one backend.
+    """The music models that can run now (`models`, `models_by_provider`, `provider_models`:
+    unchanged), and every model the backend(s) run, downloaded or not (`declared_models`:
+    the `list_music_providers` rows plus `usable`), optionally for one backend.
 
     `provider` names the backend by full id (`abstractmusic:minimax-music3`) or short name
     (`minimax-music3`). It is resolved by AbstractCore's registry against the REGISTERED
     backends: a name that selects none is an error naming the registered backends
-    (`available: false`, `error`), never an empty list that reads as "no models".
-    `backend_id` is the backend it resolved to.
+    (`available: false`, `error`, and `error_details` with `failure_kind: "request_refused"`,
+    `named_by: "request"`, `named_by_source: "provider"`), never an empty list that reads
+    as "no models". `backend_id` is the backend it resolved to.
     """
     task_value = str(task or "").strip() or "text_to_music"
     provider_value = str(provider or "").strip()
@@ -1569,50 +1770,320 @@ def local_list_music_models(
         )
         registered = _music_registered_backends(registry)
         if provider_value:
-            backend_id = registry.resolve_backend_id("music", provider_value)
+            backend_id = registry.resolve_backend_id("music", provider_value, named_by_source="provider")
+        declarations = registry.declared_models("music")
         music = registry.music
         raw = music.list_models(task=task_value, provider=backend_id) if hasattr(music, "list_models") else []
     except Exception as exc:
-        return _with_status(
-            {
-                "task": task_value,
-                "provider": provider_value or None,
-                "backend_id": backend_id,
-                "models": [],
-                "providers": [],
-                "available_providers": [],
-                "models_by_provider": {},
-                "provider_models": [],
-                "registered_backends": registered,
-            },
+        return _failed_listing(
+            _music_models_payload(task_value, provider_value, backend_id, registered, []),
             source="abstractmusic.local",
-            available=False,
-            error=str(exc),
+            exc=exc,
         )
 
-    models = [dict(item) for item in list(raw or []) if isinstance(item, dict)]
-    if backend_id:
-        models = [item for item in models if _music_record_matches_selector(item, backend_id)]
-    models_by_provider = _music_models_by_provider(models)
-    providers = _dedupe_strings(
-        [_music_model_provider(item) for item in models if _music_model_provider(item)]
+    payload = _music_models_payload(task_value, provider_value, backend_id, registered, raw)
+    # One discovery round, as before: the rows come from the registry's declarations and the
+    # records just listed (no second `provider_details` round, which probes remote services).
+    payload["declared_models"] = _music_declared_model_rows(
+        [],
+        registered=registered,
+        declarations=declarations,
+        usable=payload["models"],
+        listed=_music_listed_records(raw, backend_id),
+        backend_id=backend_id,
     )
     return _with_status(
-        {
-            "task": task_value,
-            "provider": provider_value or None,
-            "backend_id": backend_id,
-            "registered_backends": registered,
-            "models": models,
-            "providers": providers,
-            "available_providers": providers,
-            "models_by_provider": models_by_provider,
-            "provider_models": _provider_models_from_mapping(models_by_provider),
-        },
+        payload,
         source="abstractmusic.local",
-        available=bool(models or providers),
+        available=bool(payload["models"] or payload["providers"]),
         error=None,
     )
+
+
+def _music_models_payload(
+    task: str, provider: str, backend_id: Optional[str], registered: list[Dict[str, Any]], raw: Any
+) -> Dict[str, Any]:
+    """The `list_music_models` answer (local and remote): the records of the models that can RUN
+    NOW (`_record_usable`), restricted to `backend_id` when the request named a backend, and the
+    maps built from them. A model that cannot run yet is in `declared_models` only."""
+    models = [item for item in _music_listed_records(raw, backend_id) if _record_usable(item)]
+    models_by_provider = _music_models_by_provider(models)
+    providers = _dedupe_strings([_music_model_provider(item) for item in models if _music_model_provider(item)])
+    return {
+        "task": task,
+        "provider": provider or None,
+        "backend_id": backend_id,
+        "registered_backends": registered,
+        "models": models,
+        "providers": providers,
+        "available_providers": providers,
+        "models_by_provider": models_by_provider,
+        "provider_models": _provider_models_from_mapping(models_by_provider),
+        "declared_models": [],
+        "error_details": None,
+    }
+
+
+def _music_listed_records(raw: Any, backend_id: Optional[str]) -> list[Dict[str, Any]]:
+    """Every model record a `list_models` round returned (usable or not), restricted to
+    `backend_id` when one is named."""
+    records = [dict(item) for item in list(raw or []) if isinstance(item, dict)]
+    if backend_id:
+        records = [item for item in records if _music_record_matches_selector(item, backend_id)]
+    return records
+
+
+def _blank_to_none(value: Any) -> Any:
+    """A query value that names nothing (None, or a blank string) is None; anything else is
+    kept as given, so AbstractCore refuses a non-string by name rather than it being dropped."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    return value.strip() if isinstance(value, str) else value
+
+
+_SELECTION_NAMES = ("provider", "model", "route_backend", "route_model")
+
+
+def _selection_names(capability: Any, **names: Any) -> Tuple[str, Dict[str, Any]]:
+    cap = str(capability or "").strip()
+    if not cap:
+        raise ValueError("resolve_capability_selection needs a capability (music, voice, vision ...).")
+    values = {key: _blank_to_none(names.get(key)) for key in _SELECTION_NAMES}
+    if all(value is None for value in values.values()):
+        raise ValueError(
+            "resolve_capability_selection resolves names: give `provider` and/or `model` (a request's), "
+            "or `route_backend` / `route_model` (a stored output route's)."
+        )
+    return cap, values
+
+
+def _selection_payload(capability: str, names: Dict[str, Any], registered: list[Dict[str, Any]]) -> Dict[str, Any]:
+    return {
+        "capability": capability,
+        **names,
+        "backend_id": None,
+        "selected_model": None,
+        "declaring_backends": [],
+        "registered_backends": registered,
+        "error_details": None,
+    }
+
+
+def local_resolve_capability_selection(
+    capability: str,
+    *,
+    provider: Any = None,
+    model: Any = None,
+    route_backend: Any = None,
+    route_model: Any = None,
+) -> Dict[str, Any]:
+    """What the names given select, as AbstractCore's registry decides it
+    (`CapabilityRegistry.select(capability, backend=provider, model=model,
+    route_backend=route_backend, route_model=route_model)`). It reads the registered backends
+    and their model declarations only: no backend is built, no plugin discovery runs, no
+    remote service is probed, no model is loaded.
+
+    - `provider` / `model`: a request's names; `route_backend` / `route_model`: a stored
+      `output.<capability>` route's (judged as the route a request inherits: it applies to
+      what the request leaves unnamed).
+    - `backend_id`: the registered backend the names select; `selected_model`: the model
+      it would be handed (its own spelling of a model it declares), None when none is named
+      (the backend's own default).
+    - `declaring_backends`: the registered backends whose declarations carry `model` (else
+      `route_model`); empty when no model is named, or none declares it.
+    - `registered_backends`: every registered backend of `capability` (`backend_id`, `name`,
+      `priority` ...).
+    - Names that select nothing (an unknown backend, a model the named backend does not run,
+      a model no single backend declares) are `available: false`, `error` (the registry's
+      sentence) and `error_details` (`failure_kind: "request_refused"`, `named_by`:
+      `"request"` with `named_by_source` `"provider"` / `"model"`, or `"stored_route"` with
+      `"output.<capability> route"`).
+
+    A host preference (`music_backend`) is not consulted: the answer is for the names given.
+    At least one name is needed (ValueError).
+    """
+    cap, names = _selection_names(capability, provider=provider, model=model, route_backend=route_backend, route_model=route_model)
+    payload = _selection_payload(cap, names, [])
+    try:
+        from abstractcore.capabilities.backend_selectors import backends_declaring_model
+
+        # No host preference: this answers for the names given (see above).
+        registry = _runtime_capability_registry(host_preferences=False)
+        payload["registered_backends"] = _registered_backend_rows(registry.list_backend_infos(cap), cap)
+        deciding_model = names["model"] if names["model"] is not None else names["route_model"]
+        if isinstance(deciding_model, str):
+            declared = registry.declared_models(cap)
+            payload["declaring_backends"] = backends_declaring_model(
+                deciding_model, {bid: entry.get("models") or [] for bid, entry in declared.items()}
+            )
+        selection = registry.select(
+            cap,
+            backend=names["provider"],
+            model=names["model"],
+            route_backend=names["route_backend"],
+            route_model=names["route_model"],
+        )
+    except Exception as exc:
+        return _failed_listing(payload, source="abstractcore.local", exc=exc)
+    payload["backend_id"] = selection.backend_id
+    payload["selected_model"] = selection.model
+    return _with_status(payload, source="abstractcore.local", available=True, error=None)
+
+
+def _server_declarations(capabilities_payload: Dict[str, Any], capability: str) -> Optional[Dict[str, Dict[str, Any]]]:
+    """The model declarations an AbstractCore server reports for `capability` in
+    `GET /v1/capabilities` (`declared_models`: `{backend_id: {"models", "remote"}}`), or None
+    when it reports none (AbstractCore 2.42.0)."""
+    declared = capabilities_payload.get("declared_models") if isinstance(capabilities_payload, dict) else None
+    entry = declared.get(capability) if isinstance(declared, dict) else None
+    if not isinstance(entry, dict):
+        return None
+    return {
+        str(bid): {
+            "models": [m for m in list(d.get("models") or []) if isinstance(m, str)],
+            "remote": d.get("remote"),
+            "downloads": dict(d.get("downloads")) if isinstance(d.get("downloads"), dict) else {},
+        }
+        for bid, d in entry.items()
+        if isinstance(d, dict)
+    }
+
+
+def remote_selection_answer(capability: str, names: Dict[str, Any], answer: Dict[str, Any], *, server: str) -> Dict[str, Any]:
+    """The local answer's shape from the server's `GET /v1/capabilities/{capability}/selection`
+    (`answer`, as `_discovery_get` returns it): its fields on success; on failure its sentence
+    as `error` and the typed record (`request_refused` when its error body carries the refusal
+    contract, with `named_by` / `named_by_source`; else `generation_failed`)."""
+    source = "abstractcore.remote"
+    registered = _registered_backend_rows(answer.get("registered_backends"), capability)
+    payload = _selection_payload(capability, names, registered)
+    if answer.get("available") is False:
+        from .capability_failures import capability_failure_details
+
+        body = answer.get("upstream_error")
+        error = body.get("error") if isinstance(body, dict) else None
+        message = str((error or {}).get("message") or answer.get("error") or f"selection failed on {server}")
+        if isinstance(error, dict) and error.get("request_refused") is True:
+            exc: BaseException = _ServerRefusal(message, named_by=error.get("named_by"), named_by_source=error.get("named_by_source"))
+        else:
+            exc = RuntimeError(message)
+        out = _with_status(payload, source=source, available=False, error=message)
+        out["error_details"] = capability_failure_details(exc)
+        out["error_details"]["capability"] = capability
+        for key in ("status_code", "upstream_error"):
+            if key in answer:
+                out[key] = answer[key]
+        return out
+    payload["backend_id"] = answer.get("backend_id")
+    payload["selected_model"] = answer.get("selected_model")
+    payload["declaring_backends"] = [str(b) for b in list(answer.get("declaring_backends") or [])]
+    return _with_status(payload, source=source, available=True, error=None)
+
+
+class _ServerRefusal(RuntimeError):
+    """A server's refusal (its error body's `request_refused: true`), carrying the contract's
+    attributes so `capability_failure_details` types it."""
+
+    request_refused = True
+
+    def __init__(self, message: str, *, named_by: Any = None, named_by_source: Any = None) -> None:
+        super().__init__(message)
+        self.named_by = named_by if isinstance(named_by, str) and named_by.strip() else None
+        self.named_by_source = named_by_source if isinstance(named_by_source, str) and named_by_source.strip() else None
+
+
+def remote_resolve_capability_selection(
+    capability: str,
+    *,
+    provider: Any = None,
+    model: Any = None,
+    route_backend: Any = None,
+    route_model: Any = None,
+    capabilities_payload: Dict[str, Any],
+    server: str,
+) -> Dict[str, Any]:
+    """`local_resolve_capability_selection` against an AbstractCore server, from what its
+    `GET /v1/capabilities` returns (`capabilities_payload`: the registered backends).
+
+    A backend name (`provider`, else `route_backend`) is resolved by AbstractCore's own rule
+    (`resolve_backend_selector`) against the SERVER's registered backends, and one that
+    selects none is the same typed refusal. A model (`model`, `route_model`) cannot be
+    resolved here: the server reports neither its backends' model declarations nor a
+    selection route, so names that include a model (`model` or `route_model`) are answered
+    `available: false`, `supported: false` (not a refusal: a request is resolved, or
+    refused, on the server).
+    """
+    from abstractcore.capabilities.backend_selectors import (
+        BackendSelectorError,
+        registered_backends_sentence,
+        resolve_backend_selector,
+        selection_refusal,
+    )
+
+    cap, names = _selection_names(capability, provider=provider, model=model, route_backend=route_backend, route_model=route_model)
+    source = "abstractcore.remote"
+    if capabilities_payload.get("available") is False:
+        error = RuntimeError(
+            f"The AbstractCore server at {server} did not report its registered {cap} backends "
+            f"(GET /v1/capabilities): {capabilities_payload.get('error')}"
+        )
+        out = _failed_listing(_selection_payload(cap, names, []), source=source, exc=error)
+        for key in ("status_code", "upstream_error"):
+            if key in capabilities_payload:
+                out[key] = capabilities_payload[key]
+        return out
+    registered = _registered_backend_rows(capabilities_payload.get("backends"), cap)
+    payload = _selection_payload(cap, names, registered)
+    # The level that decides (as `CapabilityRegistry.select`): the request, else the route.
+    if names["provider"] is not None or names["model"] is not None:
+        selector, named_by, named_source = names["provider"], "request", "provider"
+    else:
+        selector, named_by, named_source = names["route_backend"], "stored_route", f"output.{cap} route"
+    model_name = next((names[key] for key in ("model", "route_model") if names[key] is not None), None)
+    if model_name is not None:
+        out = _failed_listing(
+            payload,
+            source=source,
+            exc=RuntimeError(
+                f"The AbstractCore server at {server} does not report which models its {cap} backends declare "
+                f"(no selection route), so the model {model_name!r} cannot be resolved here; "
+                "a request naming it is resolved, or refused, by the server."
+            ),
+        )
+        out["supported"] = False
+        return out
+    try:
+        if not registered:
+            # As locally: nothing registered at all is "not installed", not a refusal.
+            raise RuntimeError(
+                f"No {cap} backends are registered on the AbstractCore server at {server} "
+                f"(asked for {selector!r}). {registered_backends_sentence(cap, [])}"
+            )
+        try:
+            backend_id = resolve_backend_selector(
+                cap, selector, [row["backend_id"] for row in registered], named_by=named_by, named_by_source=named_source
+            )
+        except BackendSelectorError as e:
+            # The registry's own sentences (`CapabilityRegistry.resolve_backend_id`).
+            if named_by == "stored_route":
+                lead = (
+                    f"The configured output route for {cap} names backend {selector!r}, which selects no registered "
+                    "backend, and no other backend is used in its place. Fix the route, or name the backend in the request."
+                )
+            else:
+                lead = f"Unknown {cap} backend selector: {selector!r} (named by {named_source})."
+            raise selection_refusal(
+                cap,
+                f"{lead} {e}",
+                named_by=named_by,
+                named_by_source=named_source,
+                cause=e,
+                details={"provider": selector, "registered_backends": list(e.registered), "candidates": list(e.candidates)},
+            ) from e
+    except Exception as exc:
+        return _failed_listing(payload, source=source, exc=exc)
+    payload["backend_id"] = backend_id
+    return _with_status(payload, source=source, available=True, error=None)
 
 
 def local_list_vision_provider_models(

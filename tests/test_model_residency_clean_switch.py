@@ -73,7 +73,7 @@ def pool(monkeypatch):
 def test_switching_the_default_ejects_the_previous_in_process_model(pool):
     client, ejects = pool
     old = client._llm
-    assert client.set_default_provider_model(provider="mlx", model="vendor/B") is True
+    assert bool(client.set_default_provider_model(provider="mlx", model="vendor/B")) is True
     assert ejects == [("mlx", "vendor/A")], "the dropped default must be ejected process-wide (MUTANT: no eject -> RED)"
     assert client._llm is not old and client._llm.model == "vendor/B"
     assert client._last_switch_ejects["mlx/vendor/A"]["ok"] is True
@@ -109,7 +109,9 @@ def test_a_switch_never_cancels_a_running_generation_it_ejects_after(pool):
     assert ejects == [("mlx", "vendor/A")]
 
 
-def test_capability_route_change_unloads_the_old_capability_core_residents(pool):
+def test_capability_route_change_keeps_the_capability_core_and_its_residents(pool):
+    """A route change is handed to the running media host in place (the next request runs on the
+    new route); the capabilities and the models they hold stay."""
     client, _ = pool
     unloaded: List[Dict[str, Any]] = []
 
@@ -121,10 +123,12 @@ def test_capability_route_change_unloads_the_old_capability_core_residents(pool)
             unloaded.append(dict(selector))
             return {"unloaded": True}
 
-    client._capability_residency_core = SimpleNamespace(voice=_Facade())
-    client.set_capability_defaults({"output": {"audio": {"provider": "abstractvoice", "model": "other"}}})
-    assert client._capability_residency_core is None
-    assert unloaded == [{"task": "tts", "provider": "abstractvoice", "model": "kokoro", "load_id": "v/kokoro"}]
+    core = SimpleNamespace(voice=_Facade())
+    client._capability_residency_core = core
+    change = client.set_capability_defaults({"output": {"audio": {"provider": "abstractvoice", "model": "other"}}})
+    assert bool(change) is True and change.to_dict()["applied"] == "now"
+    assert client._capability_residency_core is core
+    assert unloaded == []
 
 
 def test_text_only_switch_keeps_the_capability_core(pool):

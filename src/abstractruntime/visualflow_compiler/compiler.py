@@ -3163,6 +3163,28 @@ def _sync_effect_results_to_node_outputs(run: Any, flow: Flow) -> RunData:
                         return aid, ref
         return None, None
 
+    def _generated_item_identity(raw: Dict[str, Any], modality: str) -> Dict[str, Any]:
+        """What ran, as the first generated item of `modality` reports it: `backend_id` (the
+        backend AbstractCore selected), `provider`, `model` (the model the backend reported
+        running) and `model_id_source` (how the backend chose it). Only what the item says;
+        never the request's names or the run's text model."""
+        outputs = raw.get("outputs") if isinstance(raw.get("outputs"), dict) else {}
+        items = outputs.get(modality)
+        item = next((i for i in items if isinstance(i, dict)), None) if isinstance(items, list) else None
+        if item is None:
+            return {}
+        metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        out: Dict[str, Any] = {}
+        for key, value in (
+            ("backend_id", item.get("backend_id")),
+            ("provider", item.get("provider")),
+            ("model", item.get("model")),
+            ("model_id_source", metadata.get("model_id_source")),
+        ):
+            if isinstance(value, str) and value.strip():
+                out[key] = value.strip()
+        return out
+
     for node_id, flow_node in flow.nodes.items():
         effect_type = flow_node.effect_type
         if not effect_type:
@@ -3337,6 +3359,21 @@ def _sync_effect_results_to_node_outputs(run: Any, flow: Flow) -> RunData:
                     "provider": raw.get("provider"),
                     "model": raw.get("model"),
                 }
+                if effect_type == "generate_music":
+                    # Keys the node carried and ignores (`executor._GENERATE_MUSIC_IGNORED_KEYS`),
+                    # from its pre-effect output: they stay visible after the effect.
+                    before = current.get("meta") if isinstance(current.get("meta"), dict) else {}
+                    if before.get("ignored_keys"):
+                        meta["ignored_keys"] = list(before["ignored_keys"])
+                    # What ran, on the node's output and its meta: the backend AbstractCore
+                    # selected and the model it reported (the result item's, never the request's).
+                    identity = _generated_item_identity(raw, "music")
+                    current["backend_id"] = identity.get("backend_id")
+                    current["model"] = identity.get("model")
+                    current["model_id_source"] = identity.get("model_id_source")
+                    meta.update(identity)
+                    if "model" not in identity:
+                        meta["model"] = None
                 current["meta"] = {k: v for k, v in meta.items() if v is not None}
                 current["raw"] = raw
                 mapped_value = artifact_ref or artifact_id

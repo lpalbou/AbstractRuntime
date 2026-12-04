@@ -28,10 +28,23 @@ cue can miss a look or voice change) and 0871 (a visit's sleep and wake entries 
 statistics), found by the visit-without-words fix (0.19.4). Recounted from disk: planned 35, proposed 23, completed
 42, deprecated 15.
 
-- Planned: 36
-- Proposed: 23
+2026-12-03: +1 proposed, 1215 (an agent can ask for generated media through a capability tool: no modality has a
+generation tool; only camera registers capability tools), found by the music-exposure audit. Recounted from disk
+(every `.md` but `README.md`, subfolders included): planned 38, proposed 25 (this item included), completed 42,
+deprecated 16.
+
+2026-12-04: +1 proposed, 1216 (one owner of AbstractCore's capabilities for residency and generation on every
+client path: a standalone `LocalAbstractCoreLLMClient` and a pooled music request that carries tools still split),
+found by the 0.24.0 music residency fix. Recounted from disk: planned 38, proposed 26, completed 42, deprecated 16.
+
+2026-12-04: +1 proposed, 1217 (a run listing can return before journal lines another thread consumed are applied:
+the race behind the flaky `test_a_reconciliation_running_beside_the_writers_changes_nothing`). Recounted from
+disk: planned 38, proposed 27, completed 42, deprecated 16.
+
+- Planned: 38
+- Proposed: 27
 - Completed: 42
-- Deprecated: 15
+- Deprecated: 16
 - Recurrent: 0
 
 2026-09-20: counts reconciled to disk (28 planned and 12 proposed before this

@@ -137,8 +137,14 @@ def test_resolver_set_after_the_media_host_exists_and_kept_across_rebuilds(pool)
     assert handler(_run(), _image_effect(), None).status == "completed"
     assert calls[-1][2] == "rotated-key"
 
-    # Changing the capability routes rebuilds the media host; it is wired like any pooled client.
+    # Changing the capability routes reaches the SAME media host in place; it keeps its resolver.
     assert client.set_capability_defaults({"output.image": {"provider": "endpoint:relay", "model": "gpt-image-2"}})
+    assert client._media_host_client() is media_host
+    assert handler(_run(), _image_effect(), None).status == "completed"
+    assert calls[-1][2] == "rotated-key"
+
+    # A rebuilt media host (a provider-agnostic setting changed) is wired like any pooled client.
+    assert client._retire_media_host("test")["retired"] is True
     assert client._media_host_client() is not media_host
     assert handler(_run(), _image_effect(), None).status == "completed"
     assert calls[-1][2] == "rotated-key"

@@ -313,3 +313,53 @@ def test_resident_generation_holds_the_same_process_wide_lock_as_the_subprocess_
 
     source = inspect.getsource(llm_mod._run_local_image_subprocess)
     assert "lock = _LOCAL_IMAGE_SUBPROCESS_LOCK" in source
+
+
+def test_a_pool_preloads_images_into_the_capabilities_its_media_requests_run_on(monkeypatch, subprocess_calls, tmp_path) -> None:
+    """The pool's residency acts on its media host's AbstractCore capabilities (the ones media
+    requests run on): a resident image load is the backend the media request uses (once), and
+    an unload returns generation to the isolated path."""
+    plugin_mod = pytest.importorskip("abstractvision.integrations.abstractcore_plugin")
+    from abstractvision.types import GeneratedAsset
+
+    backends: List[Any] = []
+
+    class _FakeDiffusersBackend:
+        backend_kind = "diffusers"
+
+        def __init__(self, model_id):
+            self.model_id, self.preloads, self.generations, self.unloaded = model_id, 0, 0, False
+            backends.append(self)
+
+        def preload(self):
+            self.preloads += 1
+
+        def unload(self):
+            self.unloaded = True
+
+        def has_loaded_model(self):
+            return self.preloads > 0 and not self.unloaded
+
+        def get_capabilities(self):
+            return None
+
+        def generate_image(self, request):
+            self.generations += 1
+            return GeneratedAsset(media_type="image", data=b"png-pool", mime_type="image/png")
+
+    monkeypatch.setattr(plugin_mod._AbstractVisionCapability, "_make_diffusers_backend",
+                        lambda self, *, model_id=None: _FakeDiffusersBackend(model_id))
+    store = InMemoryArtifactStore()
+    pool = MultiLocalAbstractCoreLLMClient(provider="mlx", model="text-model", artifact_store=store,
+                                           core_config_file=str(tmp_path / "abstractcore.json"))
+
+    loaded = pool.load_model_residency(task="image_generation", provider="huggingface", model=_KLEIN)
+    assert loaded.get("ok") is True, loaded
+    assert pool._capability_residency_core is pool._media_host_client()._llm  # one capability world
+
+    out = pool.generate(prompt="A red mug.", params=_image_params())
+
+    assert subprocess_calls == [] and len(backends) == 1 and backends[0].generations == 1
+    assert store.load(out["outputs"]["image"][0]["artifact_id"]).content == b"png-pool"
+    unloaded = pool.unload_model_residency(task="image_generation", provider="huggingface", model=_KLEIN)
+    assert unloaded.get("ok") is True and backends[0].unloaded is True, unloaded

@@ -99,7 +99,7 @@ def test_the_capability_host_refuses_text_with_a_typed_error():
     assert isinstance(exc.value, InvalidRequestError) and "needs a text model" in str(exc.value)
 
 
-def test_a_capability_defaults_change_rebuilds_the_media_host(monkeypatch):
+def test_a_capability_defaults_change_reaches_the_media_host_in_place(monkeypatch):
     import abstractcore
     from types import SimpleNamespace
     from abstractcore.core import factory
@@ -111,4 +111,7 @@ def test_a_capability_defaults_change_rebuilds_the_media_host(monkeypatch):
     assert client._media_host_client() is first
     client.set_default_provider_model(provider="mlx", model="m", capability_defaults={
         "output.voice": {"provider": "supertonic", "model": "supertonic-3"}})
-    assert client._media_host_client() is not first
+    # The same host (its capability instances and models stay), carrying the new route.
+    assert client._media_host_client() is first
+    assert first._capability_defaults == client._capability_defaults
+    assert "output.voice" in str(first._capability_defaults)

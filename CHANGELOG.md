@@ -10,6 +10,129 @@ Unreleased changes live in [`changelog.d/`](changelog.d/README.md), one file per
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-04
+
+### Added
+
+- **What names select, asked before a request runs** (`AbstractCoreDiscoveryFacade.resolve_capability_selection`).
+  For any capability (`music`, `voice`, `vision` ...), `resolve_capability_selection("music", provider=, model=,
+  route_backend=, route_model=)` answers what AbstractCore's registry (`CapabilityRegistry.select`) selects for a
+  request's `provider` / `model`, or for a stored `output.<capability>` route: `backend_id`, `selected_model` (the
+  model the backend would be handed, in its own spelling), `declaring_backends` (the registered backends that
+  declare the model) and `registered_backends`. Names that select nothing answer `available: false` with the
+  registry's `error` and `error_details` (`failure_kind: "request_refused"`, `named_by`, `named_by_source`). It
+  reads registrations and declarations only: no backend is built, no plugin discovery runs, nothing is probed, no
+  model is loaded. Through a remote AbstractCore server it asks `GET /v1/capabilities/{capability}/selection`; a
+  server without that route resolves backend names from its registered backends and answers a model with
+  `available: false`, `supported: false`.
+- **Every model a music backend runs, for the listed task, downloaded or not**: `declared_models` rows in both
+  `list_music_providers` and `list_music_models`, local and remote:
+  `{backend_id, provider_id, model_id, remote, declared, usable, downloaded, download}`. `usable`: it can run on
+  this machine now. `downloaded`: the plugin's verdict (true / false; null for a remote service or when the
+  plugin gives none). `download`: what an explicit download fetches, from the backend's declaration
+  (`declared_models(...)[backend]["downloads"]`, or the server's `GET /v1/capabilities`):
+  `{repo_id, allow_patterns, revision, size_bytes, requires}`, null when none is stated;
+  `config_facade.start_model_download_job(provider, artifact)` runs it. Each listing makes as many discovery
+  rounds as before.
+- **The `generate_music` node's output says what ran**: `backend_id`, `model` (the model the backend reported)
+  and `model_id_source`, also in `meta`; keys the node accepted without sending are listed in
+  `meta.ignored_keys`.
+- **A stored song says how its model was chosen**: the artifact's `producer.model_id_source`, beside
+  `producer.backend` and `producer.model`.
+
+### Changed
+
+- **AbstractCore 2.43.0 or newer is required** (`pyproject.toml`: base, `[apple]`, `[gpu]`): download plans in a
+  backend's declaration, `usable` / `cached` on listed models, saved capability defaults no longer adding fields
+  to a request.
+- **Music names and `available` hold only models that can run now.** In `list_music_models`, `models`,
+  `models_by_provider`, `provider_models`, `providers` and `available` (false when no model of the backend can
+  run) come from the records whose `usable` is true (AbstractCore's field, else the plugin's `metadata.usable`; a
+  record without either counts as usable). `list_music_providers`' `providers` are the providers with a model
+  that can run now. A model that cannot run yet is a `declared_models` row with `usable: false`.
+  - **Migration**: to offer a model that is not downloaded (with its size and a download), read
+    `declared_models`, not `models`.
+- **A music row describes the model for the listed task.** A backend whose listing carries the plugin's flags has
+  exactly its listed models as rows (a declared sound-effects model is not a row of the music listing), joined
+  with its declaration for `declared`, `remote` and `download`; a backend without them has its declared models
+  as rows. A listed record's own `cached` comes first, so `downloaded` is never false for weights on disk.
+  Before, the rows were the models the plugin's provider records listed, whatever the task.
+  - **Migration**: ask `list_music_providers(task="text_to_audio")` for sound-effects models.
+- **A music listing's failure is typed like a failed run's**: `list_music_providers` and `list_music_models`
+  answer `error_details` (`failure_kind` `request_refused` when the names given select nothing, with `named_by` /
+  `named_by_source`; else `generation_failed`; null on success) beside the unchanged `error`.
+- **Through a remote AbstractCore server, the music listings carry the local fields**: `providers` from
+  `GET /v1/audio/music/providers`, `provider_details` and the rows from `GET /v1/audio/music/provider-details`,
+  `registered_backends` and declarations from `GET /v1/capabilities` (sent without the caller's provider key);
+  `list_music_models` resolves `provider` against the server's registered backends (`backend_id`) and refuses a
+  name that selects none as locally. A route that fails makes the answer `available: false`, naming the route.
+  - **Migration**: a server that refuses `GET /v1/capabilities` to an unauthenticated request (it holds an OpenAI
+    key and no `ABSTRACTCORE_AUTH_TOKEN` is sent) makes `list_music_models(provider=...)` `available: false`;
+    authenticate the runtime to the server.
+- **An unload succeeds only on positive evidence from the plugin** (`unload_model_residency`, local capability
+  models). First match wins: an `error` -> `unloaded: false, ok: false`, `reason` its code (`in_use` while a
+  generation holds the model) and `error` its sentence; `state: "failed"` -> `ok: false, reason:
+  "unload_failed"`; `unloaded: true` or `state: "unloaded"` -> `unloaded: true, ok: true`; `state: "not_loaded"`
+  -> `unloaded: false, ok: true, reason: "not_loaded"`; `loaded` / `resident` still true -> `ok: false, reason:
+  "still_loaded"`; `unloaded: false` alone -> `ok: false, reason: "not_unloaded"`; anything else (an empty or
+  unreadable answer) -> `ok: false, reason: "no_outcome"`.
+  - **Migration**: an unload that answered `unloaded: true, ok: true` for these cases now answers `ok: false`
+    with a `reason`; read `reason` (retry an `in_use` model after its generation ends).
+- **A generated item's artifact tags name what produced it**: `model` is the model the capability backend
+  reported, `provider` and the new `backend` tag the backend; the runtime's own text model (`media-only` on
+  AbstractCore's capability host) is `runtime_model` / `runtime_provider`; a backend that reports no model leaves
+  no `model` tag.
+  - **Migration**: read the runtime's text model from the `runtime_model` tag.
+- **The VisualFlow `generate_music` node sends every value it carries, typed, or fails the run naming it.** Its
+  keys: text `prompt`, `format`, `music_provider`, `music_model`, `lyrics`, `text_planner_mode`,
+  `vocal_language`, `negative_prompt`, `keyscale`, `timesignature`; numbers `duration_s`, `bpm`,
+  `guidance_scale`, `fade_out_s`; whole numbers `seed` (every digit kept), `sample_rate`,
+  `num_inference_steps`; flags `instrumental`, `enhance_prompt`, `structure_prompt`, `auto_lyrics`, `planning`,
+  `allow_early_end`, `structure_fill`, `silence_after_song_end`; `composition_plan`, `positive_styles`,
+  `negative_styles`; `extra` (a backend's own options with no key of their own, each sent as a field). The
+  node's own `provider` / `model` are its music backend and model under their older names (used when
+  `music_provider` / `music_model` is not set, else listed in `meta.ignored_keys`); `runtime_provider` /
+  `runtime_model` are accepted and never sent. Values are read as before (`"45"`, `""` for not set, `7.0` for a
+  whole number, a non-zero number as true). A key the node does not read, or a value it cannot use (a seed
+  `7.5` or `"abc"`, an `instrumental` of `"maybe"`, a field set twice), fails the RUN when the node runs:
+  `failed`, the error naming the key or input and the value, `error_details` a refusal (`request_refused`,
+  `named_by: "request"`, `named_by_source`: the key), one ledger record, never retried. The flow still compiles
+  and the nodes before it run.
+  - **Migration**: a saved node's `provider` / `model` now select the music backend and model (0.23.0 dropped
+    them and ran the default backend); put a backend's own option with no key of its own (`ar_temperature`,
+    `memory_mode` ...) in `extra`; a misspelled key is named by the failed run.
+
+### Fixed
+
+- **A pool's model residency acts on the capabilities its media requests run on**
+  (`MultiLocalAbstractCoreLLMClient`; `llm_client._local_capability_residency_core`). Load, list and unload of
+  a capability model (music, image, voice ...) used a second AbstractCore capability core of their own, while
+  media-only requests ran on the pool's media host: a music model a generation loaded (AbstractMusic keeps it
+  resident) was not listed and could not be unloaded, and a preloaded music model was not the one the next
+  generation used (a second copy of its weights). Both now go through the media host's capabilities: a model a
+  generation loaded is listed and unloaded where it lives, and a preloaded model is the one generations use.
+  A capability-default (route) change is handed to the running media host in place, as to the pooled text
+  clients: the next request runs on the new route and nothing is unloaded or rebuilt (which model is resident
+  then follows from what requests name). Only a change of the pool's provider-agnostic settings (the
+  `llm_kwargs` half that is not the endpoint: timeouts, tracing, a capability plugin's own settings) needs a
+  new media host; it is checked first: every model the host holds is unloaded (a generation's too), and the
+  host is rebuilt for the next request. A media request in flight and that rebuild are mutually exclusive.
+  This fixes the pool's media-only requests (the Generate Music node, the run facade's `generate_music`); a standalone
+  `LocalAbstractCoreLLMClient` and a pooled music request that carries tools are not changed (backlog 1216).
+  - **Migration**: a pool's `set_default_provider_model` / `set_capability_defaults` answer a `DefaultsChange`:
+    truthy when something changed, as the bool they returned (compare with `bool(...)`, not `is True`), and
+    `to_dict()` = `{changed, applied: "now" | "after_running_generation" | "refused", applies_after, error,
+    media_host}`. `after_running_generation`: the settings are saved and requests until the running
+    generation ends still run on the old media host; `refused`: a model would not unload, NOTHING was changed
+    and `error` names the model and why. Show `applies_after` / `error` to the person who saved.
+- **A music residency load says whether it loaded now** (`loaded_new`): a capability whose load answer does not
+  say it (AbstractMusic) is read on its own listing, not held before the load and loaded after; it always
+  answered `false`.
+- **A node that refuses its inputs fails the run instead of raising out of `tick()`** (`core/runtime.py`): an
+  exception from a node handler that carries the refusal contract (`request_refused = True`, with `named_by` /
+  `named_by_source`) ends the run `failed` with `error_details` (`failure_kind: "request_refused"`), one failed
+  ledger record and the terminal status event, never retried. Any other exception still propagates.
+
 ## [0.23.0] - 2026-12-03
 
 ### Added

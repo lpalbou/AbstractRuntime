@@ -9,6 +9,8 @@ Scope:
 - model capability lookup
 - audio/voice/TTS/STT catalogs (voice library changes: `voice_facade.AbstractCoreVoiceFacade`)
 - music provider/model catalogs
+- what the names a request gives select (`resolve_capability_selection`: the backend and model
+  AbstractCore's registry selects for `provider` / `model`, or the typed refusal)
 - vision provider catalogs
 - vision adapter catalogs
 - cached vision model snapshots
@@ -134,6 +136,18 @@ class AbstractCoreDiscoveryClient(Protocol):
         base_url: Optional[str] = None,
         provider_api_key: Optional[str] = None,
         provider: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        ...
+
+    def resolve_capability_selection(
+        self,
+        capability: str,
+        *,
+        provider: Any = None,
+        model: Any = None,
+        route_backend: Any = None,
+        route_model: Any = None,
         **kwargs: Any,
     ) -> Dict[str, Any]:
         ...
@@ -350,6 +364,10 @@ class AbstractCoreDiscoveryFacade:
         provider_api_key: Optional[str] = None,
         **kwargs: Any,
     ) -> Dict[str, Any]:
+        """`providers` (usable now), `provider_details` (every provider, usable or not),
+        `declared_models` (`backend_id`, `provider_id`, `model_id`, `remote`, `downloaded`),
+        `registered_backends`; locally and through a remote AbstractCore server. A failure is
+        `available: false`, `error` and `error_details` (the failed run's typed record)."""
         return self._client.list_music_providers(
             task=task,
             base_url=base_url,
@@ -366,12 +384,59 @@ class AbstractCoreDiscoveryFacade:
         provider: Optional[str] = None,
         **kwargs: Any,
     ) -> Dict[str, Any]:
+        """The music models that can run now; `provider` (full id or short name) restricts
+        them to the backend it selects (`backend_id`). A name that selects no registered
+        backend is `available: false` with `error_details.failure_kind == "request_refused"`
+        (`named_by: "request"`, `named_by_source: "provider"`), locally and remotely."""
         return self._client.list_music_models(
             task=task,
             base_url=base_url,
             provider_api_key=provider_api_key,
             provider=provider,
             **kwargs,
+        )
+
+    def resolve_capability_selection(
+        self,
+        capability: str,
+        *,
+        provider: Any = None,
+        model: Any = None,
+        route_backend: Any = None,
+        route_model: Any = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """What names select for `capability` (`music`, `voice`, `vision` ...), decided by
+        AbstractCore's registry (`CapabilityRegistry.select`) from the registered backends and
+        their model declarations only: no backend is built, no plugin discovery runs, no remote
+        service is probed, no model is loaded.
+
+        Names: a request's `provider` (backend id or short name) and/or `model`; a stored
+        `output.<capability>` route's `route_backend` / `route_model` (judged as the route a
+        request inherits: it fills what the request leaves unnamed). At least one (ValueError).
+
+        Answers `backend_id` (the registered backend selected), `selected_model` (the model it
+        would be handed; None: its own default), `declaring_backends` (the registered backends
+        that declare `model`, else `route_model`), `registered_backends` (`backend_id`, `name`,
+        `priority` ...), and `available` / `error` / `error_details`. Names that select
+        nothing are `available: false` with `error_details.failure_kind == "request_refused"`
+        and `named_by` / `named_by_source` (`request` + `provider` / `model`, or
+        `stored_route` + `output.<capability> route`); anything else that fails is
+        `generation_failed`. A host preference (`music_backend`) is not consulted.
+
+        Through a remote AbstractCore server it asks the server's registry
+        (`GET /v1/capabilities/{capability}/selection`). A server without that route
+        (AbstractCore 2.42.0) resolves backend names from its registered backends and answers
+        a model with `available: false`, `supported: false`.
+        """
+        resolve = getattr(self._client, "resolve_capability_selection", None)
+        if not callable(resolve):
+            raise RuntimeError(
+                f"{type(self._client).__name__} does not implement resolve_capability_selection "
+                "(AbstractRuntime's local and remote AbstractCore clients do)."
+            )
+        return resolve(
+            capability, provider=provider, model=model, route_backend=route_backend, route_model=route_model, **kwargs
         )
 
     def list_vision_provider_models(

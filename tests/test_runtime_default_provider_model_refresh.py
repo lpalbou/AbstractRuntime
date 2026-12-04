@@ -185,7 +185,7 @@ def test_pool_default_refresh_replaces_the_connection_half(monkeypatch: Any) -> 
     assert built[-1]["base_url"] == "http://relay/v1"
 
     changed = pool.set_default_provider_model(provider="lmstudio", model="local-model", llm_kwargs={})
-    assert changed is True
+    assert bool(changed) is True
 
     shared, connection = _split_connection_scoped_llm_kwargs(pool._llm_kwargs)
     assert connection == {}, "the previous endpoint/credential must not survive a default change"
@@ -217,7 +217,7 @@ def test_pool_default_refresh_is_a_noop_when_nothing_moved(monkeypatch: Any) -> 
     pool = mod.MultiLocalAbstractCoreLLMClient(provider="lmstudio", model="m", llm_kwargs={"timeout": 5.0})
     before = pool._default_client
 
-    assert pool.set_default_provider_model(provider="lmstudio", model="m", llm_kwargs={}) is False
+    assert bool(pool.set_default_provider_model(provider="lmstudio", model="m", llm_kwargs={})) is False
     assert pool._default_client is before, "a no-op refresh must not rebuild the default client"
 
 
@@ -245,7 +245,7 @@ def test_pool_capability_defaults_refresh_keeps_the_endpoint(monkeypatch: Any) -
     changed = pool.set_capability_defaults(
         {"routes": [{"key": "output.voice", "provider": "supertonic", "model": "supertonic-3"}]}
     )
-    assert changed is True
+    assert bool(changed) is True
     assert pool._llm_kwargs.get("base_url") == "http://relay/v1"
     assert pool._llm_kwargs.get("api_key") == "relay-key"
     assert pool._capability_defaults["output.voice"]["provider"] == "supertonic"

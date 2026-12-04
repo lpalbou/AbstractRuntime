@@ -262,6 +262,101 @@ ENTITY_MEMORY_EFFECT_PINS: Dict[str, tuple[str, tuple[str, ...]]] = {
 PUBLISH_CONFIG_KEYS = ("recipient", "channels")
 
 
+# The `generate_music` node: every key it reads from its pins and config, with its type. A
+# key a node carries that is not here fails that node when it runs (`_create_generate_music_handler`).
+# Text (a non-empty string, trimmed at its ends: inner lines, tags and spacing are kept):
+_GENERATE_MUSIC_TEXT_KEYS = (
+    "lyrics",
+    "text_planner_mode",
+    "vocal_language",
+    "negative_prompt",
+    "keyscale",
+    "timesignature",
+)
+# (key, aliases, "number" | "integer"): a number is an int or float sent as given; an integer
+# is exact (a large seed keeps every digit; 7.5 fails).
+_GENERATE_MUSIC_NUMBER_KEYS = (
+    ("duration_s", ("duration", "durationS"), "number"),
+    ("bpm", (), "number"),
+    ("seed", (), "integer"),
+    ("sample_rate", ("sampleRate",), "integer"),
+    ("num_inference_steps", ("numInferenceSteps",), "integer"),
+    ("guidance_scale", ("guidanceScale",), "number"),
+    ("fade_out_s", (), "number"),
+)
+# true / false (a bool, 0 / 1, or true/false/yes/no/on/off):
+_GENERATE_MUSIC_FLAG_KEYS = (
+    "instrumental",
+    "enhance_prompt",
+    "structure_prompt",
+    "auto_lyrics",
+    "planning",
+    "allow_early_end",
+    "structure_fill",
+    "silence_after_song_end",
+)
+# The inputs a node shows (the names above, the prompt, the format, the backend and model
+# selectors, the backend's own options `extra`, and the structured ones).
+_GENERATE_MUSIC_PRIMARY_KEYS = frozenset(
+    {
+        "prompt",
+        "format",
+        "music_provider",
+        "music_model",
+        "extra",
+        "composition_plan",
+        "positive_styles",
+        "negative_styles",
+        *_GENERATE_MUSIC_TEXT_KEYS,
+        *(key for key, _aliases, _kind in _GENERATE_MUSIC_NUMBER_KEYS),
+        *_GENERATE_MUSIC_FLAG_KEYS,
+    }
+)
+_GENERATE_MUSIC_KEYS = frozenset(
+    {
+        *_GENERATE_MUSIC_PRIMARY_KEYS,
+        "text",  # = prompt
+        "response_format",  # = format
+        "musicProvider",
+        "provider_music",
+        "musicModel",
+        "model_music",
+        # Read to be refused by name: the backend selector is `music_provider`.
+        "music_backend",
+        "musicBackend",
+        "backend_music",
+        *(alias for _key, aliases, _kind in _GENERATE_MUSIC_NUMBER_KEYS for alias in aliases),
+    }
+)
+# `provider` / `model` on a `generate_music` node (config, pin defaults, its own pins) are the
+# music backend and model under their older names: AbstractFlow's editor reads them so since
+# its first `generate_music` node (0.3.13, `useFlow.ts` copies them to `music_provider` /
+# `music_model`). They are honoured the same way: used when `music_provider` / `music_model`
+# is not set; when it is, it wins and the older key is named in `meta.ignored_keys`.
+_GENERATE_MUSIC_LEGACY_SELECTORS = {"provider": "music_provider", "model": "music_model"}
+# Keys AbstractFlow's published editor wrote on a `generate_music` node that never had an effect
+# in the runtime: accepted, never sent, named in the node's `meta.ignored_keys`. They are the text
+# route of the legacy `llm_call` music node, written by the editor's conversion
+# (`src/utils/visualFlowCompat.ts`), and no runtime ever read them.
+_GENERATE_MUSIC_IGNORED_KEYS = frozenset({"runtime_provider", "runtime_model"})
+
+
+class GenerateMusicInputRefused(ValueError):
+    """A `generate_music` input whose value the node cannot send as given (`7.5` for a seed,
+    `"maybe"` for a flag ...). It carries the refusal contract (`request_refused`, `named_by`,
+    `named_by_source` = the input), so the runtime fails the run as a typed refusal
+    (`error_details.failure_kind == "request_refused"`), once, never retried."""
+
+    request_refused = True
+    named_by = "request"
+
+    def __init__(self, input_name: str, message: str) -> None:
+        super().__init__(message)
+        self.named_by_source = input_name
+# Keys of any effect node's config that the compiler itself reads.
+_EFFECT_NODE_KEYS = frozenset({"continueOnError", "continue_on_error", "_visual_type"})
+
+
 def publish_config_defaults(node_type: str, config: Any) -> Dict[str, Any]:
     """`{recipient?, channels?}` from a publish_event node's effectConfig (copies), else {}."""
     if node_type != "publish_event" or not isinstance(config, dict):
@@ -3362,8 +3457,114 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
 
         return handler
 
+    def _music_number(name: str, value: Any, kind: str) -> Any:
+        """A `generate_music` number input, read as AbstractRuntime 0.23.0 read it except where
+        that changed the value: None when unset (None, or an empty or blank string); a `number`
+        is a float (`10`, `"10"`, `"12.5"`); an `integer` is an exact int (`7`, `"7"`, `7.0`,
+        `"7.0"`; a large seed keeps every digit). Anything 0.23.0 dropped or truncated (`"abc"`,
+        `true`, NaN, a seed `7.5`) fails the node, naming the input."""
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        if not isinstance(value, bool):
+            text = value.strip() if isinstance(value, str) else None
+            if kind == "integer":
+                if isinstance(value, int):
+                    return value
+                if text is not None:
+                    try:
+                        return int(text)
+                    except ValueError:
+                        pass
+                try:
+                    parsed = float(text if text is not None else value)
+                except (TypeError, ValueError):
+                    parsed = None
+                if parsed is not None and parsed.is_integer():
+                    return int(parsed)
+            else:
+                try:
+                    parsed = float(text if text is not None else value)
+                except (TypeError, ValueError):
+                    parsed = None
+                if parsed is not None and parsed == parsed:
+                    return parsed
+        expected = "a whole number" if kind == "integer" else "a number"
+        raise GenerateMusicInputRefused(name, f"generate_music `{name}` must be {expected}; got {value!r}.")
+
+    def _music_flag(name: str, value: Any) -> bool:
+        """A `generate_music` true/false input, read as AbstractRuntime 0.23.0 read it except
+        where that changed the value: a bool; a number (0 is false, any other true); true /
+        false / yes / no / on / off / 1 / 0 in any case. Any other text (0.23.0 read it as
+        false: `"maybe"`) fails the node, naming the input."""
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)) and value == value:
+            return value != 0
+        if isinstance(value, str):
+            text = value.strip().lower()
+            if text in {"true", "1", "yes", "on"}:
+                return True
+            if text in {"false", "0", "no", "off"}:
+                return False
+        raise GenerateMusicInputRefused(name, f"generate_music `{name}` must be true or false; got {value!r}.")
+
     def _create_generate_music_handler(data: Dict[str, Any], config: Dict[str, Any]):
+        # Every key the node's pins (`inputs`, `pinDefaults`) and config may carry is one the
+        # handler below reads; any other fails the node when it runs, naming it: a value the
+        # node carries is sent, or the node fails (never dropped).
+        carried = (
+            {
+                str(key)
+                for key, value in (config.items() if isinstance(config, dict) else ())
+                if value is not None and key not in _EFFECT_NODE_KEYS
+            }
+            | {
+                str(pin.get("id"))
+                for pin in (data.get("inputs") if isinstance(data.get("inputs"), list) else [])
+                if isinstance(pin, dict) and pin.get("type") != "execution" and pin.get("id")
+            }
+            | {
+                str(key)
+                for key, value in (data.get("pinDefaults") if isinstance(data.get("pinDefaults"), dict) else {}).items()
+                if value is not None
+            }
+        )
+        # Keys published editors wrote that never had an effect here: accepted, not sent, and
+        # named in the node's `meta.ignored_keys` so a reader sees them.
+        ignored_keys = sorted(carried & _GENERATE_MUSIC_IGNORED_KEYS)
+        unread = sorted(carried - _GENERATE_MUSIC_KEYS - _GENERATE_MUSIC_IGNORED_KEYS - set(_GENERATE_MUSIC_LEGACY_SELECTORS))
+        # Where the node's own `provider` / `model` live: a pin or pin default (the resolved
+        # input), else its config. Never a key of the payload the previous node passed along.
+        own_pins = {
+            str(pin.get("id"))
+            for pin in (data.get("inputs") if isinstance(data.get("inputs"), list) else [])
+            if isinstance(pin, dict) and pin.get("id")
+        } | set((data.get("pinDefaults") if isinstance(data.get("pinDefaults"), dict) else {}).keys())
+
+        def own_legacy(payload: Dict[str, Any], key: str) -> str:
+            if key in own_pins and payload.get(key) not in (None, ""):
+                value = payload.get(key)
+            elif isinstance(config, dict) and config.get(key) not in (None, ""):
+                value = config.get(key)
+            else:
+                return ""
+            if not isinstance(value, str):
+                raise GenerateMusicInputRefused(key, f"generate_music `{key}` must be text; got {value!r}.")
+            return value.strip()
+        # The flow still compiles (a host that compiles saved flows at load must not lose the
+        # flow); the unknown key is kept here and fails THIS node when it runs, as a refusal
+        # naming it (`GenerateMusicInputRefused`), so nothing is dropped silently.
+        unread_message = (
+            f"generate_music does not read {', '.join(repr(k) for k in unread)}. Its inputs: "
+            f"{', '.join(sorted(k for k in _GENERATE_MUSIC_KEYS if k in _GENERATE_MUSIC_PRIMARY_KEYS))}; "
+            "a backend's own option goes in `extra`."
+            if unread
+            else None
+        )
+
         def handler(input_data: Any):
+            if unread_message is not None:
+                raise GenerateMusicInputRefused(unread[0], unread_message)
             payload = _dict_input(input_data)
             prompt = str(_input_or_config(payload, config, "prompt", "text", default="") or "")
             # No format named: none is sent, and the layers below decide (MiniMax-Music3 writes
@@ -3373,46 +3574,26 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
             if fmt:
                 output_spec["format"] = fmt
 
-            for key in (
-                "lyrics",
-                "text_planner_mode",
-                "vocal_language",
-                "negative_prompt",
-                "keyscale",
-                "timesignature",
-            ):
+            # A value that is set is sent as the text, number or flag it states, or the node
+            # fails naming it: never dropped, truncated (seed 1.7 -> 1) or read as false ("maybe").
+            for key in _GENERATE_MUSIC_TEXT_KEYS:
                 value = _input_or_config(payload, config, key)
-                if isinstance(value, str) and value.strip():
+                if value is None:
+                    continue
+                if not isinstance(value, str):
+                    raise GenerateMusicInputRefused(key, f"generate_music `{key}` must be text; got {value!r}.")
+                if value.strip():
                     output_spec[key] = value.strip()
 
-            duration_s = _coerce_float(_input_or_config(payload, config, "duration_s", "duration", "durationS"))
-            if duration_s is not None:
-                output_spec["duration_s"] = duration_s
+            for key, aliases, kind in _GENERATE_MUSIC_NUMBER_KEYS:
+                value = _music_number(key, _input_or_config(payload, config, key, *aliases), kind)
+                if value is not None:
+                    output_spec[key] = value
 
-            bpm = _coerce_float(_input_or_config(payload, config, "bpm"))
-            if bpm is not None:
-                output_spec["bpm"] = bpm
-
-            seed = _coerce_int(_input_or_config(payload, config, "seed"))
-            if seed is not None:
-                output_spec["seed"] = seed
-
-            sample_rate = _coerce_int(_input_or_config(payload, config, "sample_rate", "sampleRate"))
-            if sample_rate is not None:
-                output_spec["sample_rate"] = sample_rate
-
-            num_steps = _coerce_int(_input_or_config(payload, config, "num_inference_steps", "numInferenceSteps"))
-            if num_steps is not None:
-                output_spec["num_inference_steps"] = num_steps
-
-            guidance = _coerce_float(_input_or_config(payload, config, "guidance_scale", "guidanceScale"))
-            if guidance is not None:
-                output_spec["guidance_scale"] = guidance
-
-            for key in ("instrumental", "enhance_prompt", "structure_prompt", "auto_lyrics", "planning"):
+            for key in _GENERATE_MUSIC_FLAG_KEYS:
                 raw_value = _input_or_config(payload, config, key, default=None)
                 if raw_value is not None:
-                    output_spec[key] = _coerce_bool(raw_value)
+                    output_spec[key] = _music_flag(key, raw_value)
 
             music_provider = _nonempty_str(
                 _input_or_config(payload, config, "music_provider", "musicProvider", "provider_music")
@@ -3423,14 +3604,25 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
             legacy_music_backend = _nonempty_str(
                 _input_or_config(payload, config, "music_backend", "musicBackend", "backend_music")
             )
-            if music_provider:
-                output_spec["provider"] = music_provider
-            if music_model:
-                output_spec["model"] = music_model
+            ignored_now = list(ignored_keys)
+            selected = {"music_provider": music_provider, "music_model": music_model}
+            for legacy_key, key in _GENERATE_MUSIC_LEGACY_SELECTORS.items():
+                legacy_value = own_legacy(payload, legacy_key)
+                if not legacy_value:
+                    continue
+                if not selected[key]:
+                    selected[key] = legacy_value  # its older name (see `_GENERATE_MUSIC_LEGACY_SELECTORS`)
+                elif selected[key] != legacy_value:
+                    ignored_now.append(legacy_key)  # `music_*` wins, as in the editor
+            if selected["music_provider"]:
+                output_spec["provider"] = selected["music_provider"]
+            if selected["music_model"]:
+                output_spec["model"] = selected["music_model"]
             if legacy_music_backend:
-                raise ValueError(
-                    "generate_music uses `music_provider` as the backend selector; "
-                    "`music_backend` is not supported."
+                raise GenerateMusicInputRefused(
+                    "music_backend",
+                    f"generate_music uses `music_provider` as the backend selector; `music_backend` "
+                    f"({legacy_music_backend!r}) is not supported.",
                 )
 
             # Model-specific options (MiniMax-Music3's `allow_early_end`, `fade_out_s`,
@@ -3440,25 +3632,37 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
             # no list of them: whatever `extra` holds is sent, and a key the node already set
             # from its own input is not silently replaced.
             extra = _input_or_config(payload, config, "extra")
+            if extra is not None and not isinstance(extra, dict):
+                raise GenerateMusicInputRefused("extra", f"generate_music `extra` must be an object of request fields; got {extra!r}.")
             if isinstance(extra, dict) and extra:
                 for raw_key, value in extra.items():
                     key = str(raw_key or "").strip()
                     if not key or value is None:
                         continue
                     if key in {"modality", "task", "provider", "model", "backend", "music_backend"}:
-                        raise ValueError(
+                        raise GenerateMusicInputRefused(
+                            "extra",
                             f"generate_music `extra` cannot set {key!r}: the backend is `music_provider` and "
-                            "the model is `music_model`."
+                            "the model is `music_model`.",
                         )
                     if key in output_spec and output_spec[key] != value:
-                        raise ValueError(
+                        raise GenerateMusicInputRefused(
+                            "extra",
                             f"generate_music sets {key!r} twice, as an input ({output_spec[key]!r}) and in "
-                            f"`extra` ({value!r}); keep one."
+                            f"`extra` ({value!r}); keep one.",
                         )
                     output_spec[key] = value
             for key in ("composition_plan", "positive_styles", "negative_styles"):
                 value = _input_or_config(payload, config, key)
-                if isinstance(value, (dict, list)) and value:
+                if value is not None and not isinstance(value, (dict, list)):
+                    raise GenerateMusicInputRefused(key, f"generate_music `{key}` must be an object or a list; got {value!r}.")
+                if value:
+                    if key in output_spec and output_spec[key] != value:
+                        raise GenerateMusicInputRefused(
+                            key,
+                            f"generate_music sets {key!r} twice, as an input ({value!r}) and in `extra` "
+                            f"({output_spec[key]!r}); keep one.",
+                        )
                     output_spec[key] = value
 
             pending: Dict[str, Any] = {
@@ -3469,7 +3673,7 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
                 "params": {},
                 "output": output_spec,
             }
-            return {
+            out = {
                 "music_artifact": None,
                 "audio_artifact": None,
                 "artifact_ref": None,
@@ -3477,6 +3681,9 @@ def visual_to_flow(visual: VisualFlow) -> Flow:
                 "success": None,
                 "_pending_effect": pending,
             }
+            if ignored_now:
+                out["meta"] = {"ignored_keys": sorted(set(ignored_now))}
+            return out
 
         return handler
 

@@ -94,6 +94,32 @@ def _accepts_kwarg(fn: Any, name: str) -> bool:
     return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
+def _node_refusal_details(exc: BaseException) -> Optional[Dict[str, Any]]:
+    """The typed failure record of a node that refused its inputs, or None.
+
+    Reads the refusal contract AbstractCore defines (`backend_selectors.refusal_attributes`)
+    with no import of it: the first exception on `exc`'s explicit cause chain whose
+    `request_refused` is exactly True, with its `named_by` / `named_by_source`. The record has
+    the shape of a refused effect's (`integrations.abstractcore.capability_failures`)."""
+    seen: set = set()
+    link: Optional[BaseException] = exc
+    while link is not None and id(link) not in seen:
+        seen.add(id(link))
+        if getattr(link, "request_refused", False) is True:
+            out: Dict[str, Any] = {
+                "failure_kind": "request_refused",
+                "message": str(exc),
+                "exception": f"{type(exc).__module__}.{type(exc).__qualname__}",
+            }
+            for key in ("named_by", "named_by_source"):
+                value = getattr(link, key, None)
+                if isinstance(value, str) and value.strip():
+                    out[key] = value.strip()
+            return out
+        link = link.__cause__
+    return None
+
+
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -2989,7 +3015,30 @@ class Runtime:
                 setattr(run, "_runtime_event_inbox", self._event_inbox)
             except Exception:
                 pass
-            plan = handler(run, self._ctx)
+            try:
+                plan = handler(run, self._ctx)
+            except Exception as exc:
+                refusal = _node_refusal_details(exc)
+                if refusal is None:
+                    raise
+                # A node that refuses its own inputs as given (the refusal contract:
+                # `request_refused = True`, e.g. a `generate_music` seed of 7.5) fails the run
+                # like a refused effect: typed, recorded on the ledger, never retried. Any
+                # other exception still propagates.
+                controlled = _abort_if_externally_controlled()
+                if controlled is not None:
+                    return controlled
+                node_id = str(run.current_node or "") or "unknown"
+                rec = StepRecord.start(run=run, node_id=node_id, effect=None)
+                rec.finish_failure(refusal["message"], details=refusal)
+                self._ledger_store.append(rec)
+                run.status = RunStatus.FAILED
+                run.error = refusal["message"]
+                run.error_details = copy.deepcopy(refusal)
+                run.updated_at = utc_now_iso()
+                self._save_run_state(run)
+                self._append_terminal_status_event(run)
+                return run
 
             # Completion
             if plan.complete_output is not None:

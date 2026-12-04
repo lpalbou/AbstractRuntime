@@ -16,7 +16,7 @@ Implementation pointers (this repo):
 pip install abstractruntime
 ```
 
-The base install includes AbstractCore 2.41.0 or newer. That is the supported baseline for structured shell results (`shell_exec` and `shell_write_stdin` return a dict and a failed or timed-out command is a failed tool result, see *Command results* below), the endpoint wait (the typed `EndpointUnreachableError`: an unreachable endpoint parks the run), the idle unload (`set_model_idle_unload`, residency rows with `last_used_at`, `in_use`, `locked_by`, `idle_unload_at`), the `decision` output modality (the `output.decision` route and `/v1/decisions`), the current server auth split (`Authorization` for server auth, `X-AbstractCore-Provider-API-Key` for provider overrides), generated-media contracts, image upscaling, capability catalog, prompt-cache control-plane endpoints (including session attribution via `/acore/prompt_cache/key_meta`), host memory snapshots, the host-wide loaded-model sweep used by residency listings, the process-wide MLX residency report and eject used by model unload, durable bloc prompt-cache helpers, bindings and lifecycle operations, task-aware model residency for text/image/video/TTS/STT, current tool catalog, AbstractCore's public output-selector contract, async/sync text-generation output-selector parity, video generation endpoints, the public local vision-cache catalog helper used by Runtime discovery, vision adapter discovery plus batch/LoRA media controls, and the released shared workspace/file-filter utility surface used by Runtime packaging and integration checks.
+The base install includes AbstractCore 2.43.0 or newer. That is the supported baseline for music backend and model selection with typed refusals (2.42.0), download plans in a backend's model declaration and `usable` / `cached` on listed models (2.43.0), structured shell results (`shell_exec` and `shell_write_stdin` return a dict and a failed or timed-out command is a failed tool result, see *Command results* below), the endpoint wait (the typed `EndpointUnreachableError`: an unreachable endpoint parks the run), the idle unload (`set_model_idle_unload`, residency rows with `last_used_at`, `in_use`, `locked_by`, `idle_unload_at`), the `decision` output modality (the `output.decision` route and `/v1/decisions`), the current server auth split (`Authorization` for server auth, `X-AbstractCore-Provider-API-Key` for provider overrides), generated-media contracts, image upscaling, capability catalog, prompt-cache control-plane endpoints (including session attribution via `/acore/prompt_cache/key_meta`), host memory snapshots, the host-wide loaded-model sweep used by residency listings, the process-wide MLX residency report and eject used by model unload, durable bloc prompt-cache helpers, bindings and lifecycle operations, task-aware model residency for text/image/video/TTS/STT, current tool catalog, AbstractCore's public output-selector contract, async/sync text-generation output-selector parity, video generation endpoints, the public local vision-cache catalog helper used by Runtime discovery, vision adapter discovery plus batch/LoRA media controls, and the released shared workspace/file-filter utility surface used by Runtime packaging and integration checks.
 
 The base install also includes the remote-light media/capability plugins needed
 for AbstractCore's multimodal `generate(..., output=...)` path. Local
@@ -28,7 +28,7 @@ pip install "abstractruntime[apple]"
 pip install "abstractruntime[gpu]"
 ```
 
-With `abstractmusic>=0.1.12`, the base music integration includes the lightweight remote ACE Music backend without local model-runtime extras. The MCP worker entrypoint is included in the base Runtime install.
+With `abstractmusic>=0.3.0`, the music listings carry every declared model of the listed task with `usable`, `downloaded` and its download plan; earlier versions list only the models that can run now. The MCP worker entrypoint is included in the base Runtime install.
 
 ## Execution modes
 
@@ -295,25 +295,122 @@ registers `abstractmusic:acestep`, `abstractmusic:minimax-music3`, `abstractmusi
   run, and a host setting or stored route that no longer resolves fail the run with an error naming the value
   and the registered backends.
 - **Request fields pass through unchanged**: `lyrics`, `duration_s`, `seed` and a backend's own options
-  (MiniMax-Music3's `allow_early_end`, `fade_out_s`, `ar_temperature`, `memory_mode` ...). On the
-  `generate_music` node, a backend's own options go in its `extra` object and each key is sent as a field of its
-  own; a key that would select the backend or model, or set a field the node already set differently, is
-  refused. The node and a remote runtime send no `format` unless one is named.
+  (MiniMax-Music3's `allow_early_end`, `fade_out_s`, `ar_temperature`, `memory_mode` ...). The node and a
+  remote runtime send no `format` unless one is named.
+- **The VisualFlow `generate_music` node reads every key it carries**, from a wired pin, a pin default or its
+  config, and sends each value that is set as the field of the same name. A key it neither reads nor ignores
+  (below) fails the node when it runs, naming it (see below). A value is read as
+  AbstractRuntime 0.23.0 read it (a number as text `"45"`, an empty string for "not set", `7.0` for a whole
+  number, any non-zero number as true), except a value 0.23.0 dropped or changed (a seed `7.5` or `"abc"`, an
+  `instrumental` of `"maybe"`, a `lyrics` that is not text). Such a value fails the RUN, not the tick: the run
+  ends `failed`, its `error` names the input and the value, and `error_details` is a refusal
+  (`failure_kind: "request_refused"`, `named_by: "request"`, `named_by_source`: the input), recorded once on the
+  ledger, never retried. (The runtime does this for any node whose exception carries the refusal contract,
+  `request_refused = True`; any other exception from a node propagates out of `tick()` as before.) A key the node
+  does not read never stops the flow from compiling (a host that loads saved flows keeps it listed): when that
+  node runs, it fails the run the same way, the error naming the key and the keys the node reads
+  (`generate_music does not read 'music_providr'. Its inputs: ...`, `named_by_source`: the key); the nodes
+  before it run as usual. The keys and their types:
+  - text (trimmed at its ends; inner lines, section tags and spacing kept): `prompt` (alias `text`), `format`
+    (alias `response_format`), `music_provider` (aliases `musicProvider`, `provider_music`), `music_model`
+    (aliases `musicModel`, `model_music`), `lyrics`, `text_planner_mode`, `vocal_language`, `negative_prompt`,
+    `keyscale`, `timesignature`;
+  - number (sent as a float: `10`, `"10"`, `"12.5"`): `duration_s` (aliases `duration`, `durationS`), `bpm`,
+    `guidance_scale` (alias `guidanceScale`), `fade_out_s`;
+  - whole number (exact: a large seed keeps every digit, `7.0` and `"7.0"` are `7`, `7.5` fails): `seed`,
+    `sample_rate` (alias `sampleRate`), `num_inference_steps` (alias `numInferenceSteps`);
+  - true / false (a bool, a number: `0` false, any other true, or `true` `false` `yes` `no` `on` `off` `1` `0`
+    in any case): `instrumental`,
+    `enhance_prompt`, `structure_prompt`, `auto_lyrics`, `planning`, `allow_early_end`, `structure_fill`,
+    `silence_after_song_end`;
+  - object or list: `composition_plan`, `positive_styles`, `negative_styles`;
+  - `extra` (an object): a backend's own options that have no key above (MiniMax-Music3's `ar_temperature`,
+    `memory_mode` ...), each sent as a field of its own; one that would select the backend or model, or set a
+    field the node already set differently, is refused;
+  - `music_backend` (aliases `musicBackend`, `backend_music`) is refused, naming `music_provider`.
+  - `provider` / `model` in the node's own config, pin defaults or pins are the music backend and model under
+    their older names, as AbstractFlow's editor has read them since its first `generate_music` node (0.3.13):
+    sent as the music `provider` / `model` when `music_provider` / `music_model` is not set; when it is, it
+    wins and the older key is named in the node's `meta.ignored_keys`. A `provider` the previous node passed
+    along (not the node's own) is never read. (AbstractRuntime 0.23.0 dropped them.)
+  - ignored (accepted, never sent, named in `meta.ignored_keys`): `runtime_provider` / `runtime_model`, the text
+    route of a legacy `llm_call` music node, written by AbstractFlow's conversion of it and read by no runtime.
+  A config key the compiler reads for every effect node (`continueOnError`) is allowed. Every `generate_music`
+  node the gateway ships (`flows/bundles/*.flow`) compiles and sends what it sent with 0.23.0. The node's output
+  carries what ran: `backend_id`, `model` (the model the backend reported) and `model_id_source`, also in
+  `meta`.
 - **What ran is stored with the artifact**: the output item's `backend_id` is the backend AbstractCore
   selected and `model` the model the backend reported; the model it was handed, if any, is
   `metadata.requested_model`. The artifact's `capability_metadata` keeps the backend's report (`model_id`,
-  `model_id_source`, `runtime`, settings ...); `producer.model` is the reported model, the runtime's own text
-  model is `producer.runtime_model`. A remote runtime reads the same from the server's
+  `model_id_source`, `runtime`, settings ...); `producer.backend` is the selected backend, `producer.model` the
+  reported model and `producer.model_id_source` how the backend chose it; the runtime's own text model is
+  `producer.runtime_model`. The request's fields are in `generation.params`. The stored type is the one the
+  backend reports (MiniMax-Music3 `audio/wav`, ElevenLabs Music `audio/mpeg`). A remote runtime reads the same from the server's
   `X-AbstractCore-Music-Backend`, `X-AbstractCore-Music-Model` and `X-AbstractCore-Music-Metadata` headers.
 - **Discovery**: `list_music_providers(...)` returns `registered_backends` (`backend_id`, `name`, `priority`
   of every registered music backend), the usable `providers`, `provider_details` (every provider record of
   every registered backend, usable or not: `usable`, `metadata.models`, `metadata.cached_models`,
-  `metadata.reason`) and `declared_models` (one row per declared model: `backend_id`, `provider_id`,
-  `model_id`, `remote`, `downloaded`: whether its weights are on this machine, None for a remote service).
-  `list_music_models(provider=...)` lists the models that can run now for a backend named by full id or short
-  name and answers its `backend_id`; a name that selects nothing answers `available: false` with an `error`
-  naming the registered backends. Local discovery reads no music backend, model or endpoint from the
-  environment (credentials excepted).
+  `metadata.reason`) and `declared_models`: one row per model a registered backend runs, downloaded or not.
+  A row (both listings, local and remote):
+  `{backend_id, provider_id, model_id, remote, declared, usable, downloaded, download}`.
+  A row describes the model FOR THE LISTED TASK (`task`, `text_to_music` by default), and the plugin's task
+  listing decides which models belong to it: a backend whose listed records carry the plugin's flags (`usable`:
+  the plugin lists every model of the task, runnable or not) has exactly its listed models as rows, joined with
+  its declaration (`declared`, `remote`, `download`); a model it declares but does not list for the task (a
+  sound-effects model in the music listing) is not a row. A backend whose records carry no flag (AbstractMusic
+  0.2.2, or nothing listed for the task) has the models it DECLARES to AbstractCore's registry as rows
+  (`declared: true`: what a request's `model` selects); a backend that declares an empty list runs any
+  checkpoint, and its rows are the models its plugin lists (`declared: false`). `downloaded` is never false for
+  weights the plugin says are on disk: a listed record's own `cached` comes first. `usable`: the model can run on this machine now (the record's `usable`).
+  `downloaded`: the plugin's verdict (`cached_models`, else the record's `cached`): true / false for a local model, null
+  for a remote service or when the plugin gives none (AbstractMusic 0.2.2 in `list_music_models`: true for a
+  runnable model, null otherwise). `download`: what an explicit download fetches, from the backend's one
+  declaration (`declared_models(...)[backend]["downloads"][model]`, or the server's `GET /v1/capabilities`):
+  `{repo_id, allow_patterns, revision, size_bytes, requires}`, null when none is stated (always with
+  an AbstractCore server before 2.43.0); `config_facade.start_model_download_job(provider, artifact)` runs that download.
+  `providers` are the providers with a model that can run now.
+  `list_music_models(provider=...)` answers its `backend_id`; `models` (and `models_by_provider`,
+  `provider_models`, `providers`, `available`) hold ONLY the models that can run now (records whose `usable`
+  is true: AbstractCore's field of the record, else the plugin's `metadata.usable`; a record without either,
+  from a plugin that lists only runnable models, counts as usable), so `available` is false when no model of
+  the backend can run; every declared model, runnable or not, is a `declared_models` row, from the same single discovery
+  round (the plugin's `provider_details` is not asked: it probes remote services). A name that
+  selects nothing answers `available: false` with an `error` naming the registered backends and
+  `error_details` (below). Local discovery reads no music backend, model or endpoint from the environment
+  (credentials excepted).
+- **A listing's failure is typed like a run's**: a music listing that fails carries `error_details`, the record
+  a failed run carries (below): `failure_kind` `request_refused` when the names it was given select nothing
+  (`named_by: "request"`, `named_by_source: "provider"`), else `generation_failed`; `error` stays the sentence
+  from below. A listing that succeeds has `error_details: null`.
+- **What names select, before a request runs**: `resolve_capability_selection(capability, provider=, model=,
+  route_backend=, route_model=)` on the discovery facade answers what AbstractCore's registry
+  (`CapabilityRegistry.select`) selects for a request's `provider` / `model`, or for a stored
+  `output.<capability>` route's `route_backend` / `route_model` (judged as the route a request inherits). It
+  reads the registered backends and their model declarations only: no backend is built, no plugin discovery
+  runs, no remote service is probed, no model is loaded. It answers `backend_id`, `selected_model` (the model
+  the backend would be handed, in its own spelling; null: its own default), `declaring_backends` (the
+  registered backends that declare `model`, else `route_model`), `registered_backends`, and, when the names
+  select nothing, `available: false` with the registry's `error` and `error_details` (`request_refused`;
+  `named_by` `request` with `provider` / `model`, or `stored_route` with `output.<capability> route`). A host
+  preference (`music_backend`) is not consulted. Any capability: `music`, `voice`, `vision` ...
+- **Through a remote AbstractCore server** (`RemoteAbstractCoreLLMClient`), the answers carry the local
+  fields: `list_music_providers` reads `providers` from `GET /v1/audio/music/providers`, `provider_details`
+  and `declared_models` from `GET /v1/audio/music/provider-details`, and `registered_backends` from
+  `GET /v1/capabilities` (sent without the caller's provider key: that route names no provider);
+  `list_music_models` reads `GET /v1/capabilities` and `GET /v1/audio/music/models` (one discovery round). A
+  backend name is resolved against the server's registered backends by AbstractCore's own rule, with the same
+  refusal as locally (AbstractCore 2.42.0's `/v1/audio/music/models` answers an empty list for a name it does
+  not register). `resolve_capability_selection` asks the server's own registry
+  (`GET /v1/capabilities/{capability}/selection`): a model name resolves remotely too, and a refusal is the
+  server's sentence with `named_by` / `named_by_source` (its refusal body carries no `declaring_backends`).
+  A server that reports its declarations in `GET /v1/capabilities` (`declared_models`) gives the same
+  `declared_models` rows as locally. An AbstractCore 2.42.0 server has neither: its rows are the models its
+  plugins list (`declared: null`; `list_music_models` answers `declared_models: null`), and
+  `resolve_capability_selection` (its route answers 404) resolves backend names from the registered backends
+  and answers a `model` or `route_model` with `available: false`, `supported: false` (not a refusal: the run
+  resolves the model on the server). A route that fails (for example `GET /v1/capabilities` answering 401 to an
+  unauthenticated request while the server holds an OpenAI key) makes the answer `available: false`, naming the
+  route.
 - **A failure says what kind it is**: a failed `LLM_CALL` with a non-text output (music, image, voice ...)
   carries `error_details` on the effect outcome, the ledger step (`result.error_details`) and the failed run
   (`RunState.error_details`): `failure_kind` is `request_refused` or `generation_failed`, with `message` (the
@@ -491,7 +588,7 @@ Remote runtimes support chat media by sending OpenAI-compatible data URL content
 
 Remote multimodal generation currently supports one `output` selector per `LLM_CALL`. Hybrid runtimes use the same remote LLM/media path as remote mode while executing tools locally. Local runtimes can use AbstractCore's in-process multimodal dispatcher for richer capability plugin behavior.
 
-Local media residency goes through the installed AbstractCore capability plugins (AbstractVision for image/upscale/video, AbstractVoice for TTS/STT, AbstractMusic for music): `load_model_residency` preloads the model in-process and `list_model_residency` lists it. When no plugin can serve the task, the result is explicit rather than a pretend success:
+Local media residency goes through the installed AbstractCore capability plugins (AbstractVision for image/upscale/video, AbstractVoice for TTS/STT, AbstractMusic for music): `load_model_residency` preloads the model in-process and `list_model_residency` lists it. In a pool (`MultiLocalAbstractCoreLLMClient`, what the gateway runs) residency acts on the SAME AbstractCore capabilities the pool's media-only requests run on (its media host): a model a generation loaded and kept resident (AbstractMusic's resident memory mode) is listed and can be unloaded, and a preloaded model is the one the next generation uses (one copy of the weights). A capability-default (route) change is handed to the running media host in place (the next request runs on the new route; nothing is unloaded or rebuilt). Only a change of the pool's provider-agnostic settings (the non-endpoint half of its `llm_kwargs`: timeouts, tracing, a capability plugin's own settings) needs a new media host: every model the host holds is unloaded first, each unload's outcome read, and a media request in flight and the rebuild are mutually exclusive. `set_default_provider_model` / `set_capability_defaults` answer a `DefaultsChange` (truthy when something changed; `to_dict()`: `changed`, `applied` = `now`, `after_running_generation` (saved; requests until the running generation ends still run on the old media host, rebuilt when it ends: `applies_after: "the running generation"`) or `refused` (a model would not unload: nothing was changed, `error` names the model and why), and the `media_host` retire report). A residency `load` answers `loaded_new: true` when it loaded the model now: the plugin's own flag, else its listing (not held before, loaded after). A single `LocalAbstractCoreLLMClient` keeps a residency core of its own (its resident images run there). When no plugin can serve the task, the result is explicit rather than a pretend success:
 
 - `code="model_residency_unsupported"`
 - `requires_long_lived_server=true`
@@ -908,7 +1005,7 @@ result = facade.clear_session_prompt_caches("support-session-1")
 
 AbstractCore implements the model browser, the local-engine installer and a
 host job registry. These passthroughs need AbstractCore 2.20.0 or newer;
-the current Runtime base install requires AbstractCore 2.41.0 or newer.
+the current Runtime base install requires AbstractCore 2.43.0 or newer.
 AbstractCore 2.15.1 is the first release that records who cancelled a job.
 `abstractruntime.integrations.abstractcore.config_facade`
 passes them through unchanged, so a host such as AbstractGateway serves the same
@@ -971,6 +1068,13 @@ except core.HostActionRefused as refused:
 - Local rows also carry the serving host's identity (`host_id`, `host_name`) from AbstractCore's host-info utility; rows already carrying another host's attribution — for example sweep rows — are not overwritten. Remote listings relay the Core server's rows verbatim, including the server's host identity; Runtime never re-stamps them with the client's identity.
 - Rows report lock truth: rows for models this runtime manages carry `locked` and `lockable: true`, while sweep-only provider-server rows carry `lockable: false` because this runtime cannot enforce a lock on them. Lock state is runtime-owned — provider claims cannot supply or override `locked`, `lockable`, or `locked_at`. `pinned` is a truthful alias of `locked` (same value, Core parity), never the default-identity flag: `default` alone marks the client's default pair, so a configured capability default is never presented as pinned or loaded.
 - Local and multi-local listings also show every model the process itself still holds, even when this runtime's pool no longer references it: MLX and HuggingFace text models (`provider_state: "resident_via_other_holders"`, with `process_holders` and `held_bytes`; HuggingFace holders are full copies of the weights), and in-process embedding models as `task: "embedding"` rows with `runtime_id` `local:embedding:huggingface:<model>`, `backend: "embeddings"`, `process_holders` and `held_bytes`.
+- An unload of a capability model (image, voice, music ...) succeeds only on positive evidence from the plugin
+  (first match wins): an `error` -> `unloaded: false, ok: false`, `reason` its code (`in_use` while a
+  generation holds the model) and `error` its sentence; `state: "failed"` -> `ok: false`, `reason:
+  "unload_failed"`; `unloaded: true` or `state: "unloaded"` -> `unloaded: true, ok: true`; `state:
+  "not_loaded"` -> `unloaded: false, ok: true, reason: "not_loaded"`; `loaded` / `resident` still true ->
+  `ok: false, reason: "still_loaded"`; `unloaded: false` alone -> `ok: false, reason: "not_unloaded"`;
+  anything else (an empty or unreadable answer) -> `ok: false, reason: "no_outcome"`.
 - Every row the listing serves can be unloaded by its `runtime_id` alone. `unload_model_residency(runtime_id=...)` reads the task, provider and model from any `local:<task>:<provider>:<model>` id (text, TTS, STT, image, music or embedding) and finds a backend's own id (for example an image backend's `diffusers/<model>`) in the current listing.
 
 ## Unloading and switching models
@@ -1120,6 +1224,7 @@ AbstractRuntime's AbstractCore integration also exposes a public host discovery 
 - `list_stt_models(...)`
 - `list_music_providers(...)`
 - `list_music_models(...)`
+- `resolve_capability_selection(capability, provider=, model=, route_backend=, route_model=)`
 - `list_vision_provider_models(...)`
 - `list_cached_vision_models(...)`
 

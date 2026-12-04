@@ -1872,7 +1872,7 @@ def test_locked_pairs_survive_the_default_repoint_pool_eviction(monkeypatch) -> 
 
     changed = client.set_default_provider_model(provider="lmstudio", model="new-default")
 
-    assert changed is True
+    assert bool(changed) is True
     # The LOCKED pair's client instance (and its resident weights) survived.
     assert client._clients.get(("ollama", "llama3")) is locked_client
     # Unlocked pairs are still evicted.

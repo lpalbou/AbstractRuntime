@@ -28,7 +28,7 @@ from .serialize import dumps_compact, runstate_to_dict, steprecord_to_dict
 from .change_ring import ChangeRing as _ChangeRing
 from ..core.models import RunState, StepRecord, RunStatus, StepStatus, WaitState, WaitReason
 from ..core.run_attribution import workspace_index_fields
-from ..core.run_attribution import automation_index_fields, is_turn_root, latest_occurrence_of, row_matches
+from ..core.run_attribution import automation_index_fields, filter_values, is_turn_root, latest_occurrence_of, row_matches
 from ..core.run_identity import verify_run_identity
 from ..core.run_lifecycle import run_lifecycle_index_fields
 from ..utils.atomic_files import open_replaced, replace_file
@@ -37,6 +37,12 @@ try:  # POSIX advisory file locks (the JSONL ledger's cross-process append lock)
     import fcntl as _fcntl
 except ImportError:  # pragma: no cover - Windows
     _fcntl = None  # type: ignore[assignment]
+
+
+def _excluded_kinds(value: Any) -> frozenset:
+    """`exclude_session_kind` as a set of kinds (empty: nothing excluded)."""
+    values = filter_values(value)
+    return frozenset(str(v) for v in values) if values else frozenset()
 
 
 def _inode_of(f: Any) -> int:
@@ -368,6 +374,7 @@ class JsonFileRunStore(RunStore):
         # (SHADOW mode: `run_index_stats()["shadow_mismatches"]`). Needs the active index
         # (`use_active_index=False` is the plain scan, with no shadow).
         self._trust_index = bool(trust_index)
+        self._warming = False
         self._memo_complete = False
         # Bumped by every memo put/pop: the ranked listing is cached on it, and a read that
         # began before this store's own save of a run never overwrites that save's entry.
@@ -375,6 +382,10 @@ class JsonFileRunStore(RunStore):
         self._memo_own_seq: Dict[str, int] = {}
         self._memo_active: set[str] = set()
         self._ranked_cache: Optional[tuple[int, list]] = None
+        # The turn roots of `_trusted_ranked` minus excluded session kinds, per exclusion, cut
+        # from the same ranked list (`_trusted_roots_without`): a conversation listing walks its
+        # own rows, never the automation occurrences beside them.
+        self._roots_without_cache: Dict[frozenset, tuple] = {}
         self._memo_active_checked_dir: Optional[int] = None
         self._journal_last_size: Optional[int] = None
         self._reconcile_marks: Optional[tuple] = None
@@ -665,15 +676,16 @@ class JsonFileRunStore(RunStore):
             with contextlib.suppress(Exception):
                 tmp.unlink()
 
-    def _scan_fields(self, p: Path) -> Optional[Dict[str, Any]]:
+    def _scan_fields(self, p: Path, *, st: Any = None) -> Optional[Dict[str, Any]]:
         """Index fields for a run file: memo hit when the identity token
         matches, else one parse. None = unreadable file (tombstoned by
-        token so a torn file is not re-parsed every poll)."""
+        token so a torn file is not re-parsed every poll). `st`: the
+        caller's stat of `p`, taken in the same pass (no second stat)."""
         rid = self._run_id_from_path(p)
         with self._scan_memo_lock:
             seq0 = self._memo_version
         try:
-            token = self._stat_token(p.stat())
+            token = self._stat_token(st if st is not None else p.stat())
         except Exception:
             return None
         if rid and token[0] > 0:
@@ -736,10 +748,7 @@ class JsonFileRunStore(RunStore):
             # `parent_run_id` — everything this index needs; unchanged
             # files now cost one stat, changed ones one parse.
             self._load_scan_sidecar_once()
-            for p in self._base.glob("run_*.json"):
-                fields = self._scan_fields(p)
-                if fields is None:
-                    continue
+            for p, fields in self._index_build_rows():
                 rid = str(fields.get("__run_id") or self._run_id_from_path(p) or "")
                 if not rid:
                     continue
@@ -964,13 +973,49 @@ class JsonFileRunStore(RunStore):
                 self._run_session[rid] = sid
         self._note_active_status(rid, fields.get("status"), note=note)
 
+    def _index_build_rows(self):
+        """`(path, fields)` of every run file, for an index build: from the scan memo when a
+        complete pass has just checked it against the disk (`_memo_complete`: no glob, no stat),
+        else from a directory scan (one stat per unchanged file). A run saved, created or
+        deleted after the memo was checked reaches the index through the creation log
+        (`_sync_indexes`), as after a scan."""
+        if self._memo_complete:
+            with self._scan_memo_lock:
+                items = list(self._scan_memo.items())
+            for rid, (_tok, fields) in items:
+                if fields.get("__unparseable"):
+                    continue
+                yield self._path(rid), fields
+            return
+        for p in self._base.glob("run_*.json"):
+            fields = self._scan_fields(p)
+            if fields is not None:
+                yield p, fields
+
     def warm_session_index(self) -> None:
-        """Build the session and children indexes now (host boot), so the
-        one-time scan (~0.75 s at 20k runs) is not paid by the first chat."""
-        self._ensure_session_index()
-        self._ensure_children_index()
-        if self._use_active_index:
-            self._ensure_active_index()
+        """Build the run indexes now (host boot), so the first listing does not pay for them.
+
+        ONE pass over the folder (2026-12-12: the session, children and active indexes each
+        scanned the whole folder, 1.9 s + 1.0 s + 1.1 s on 35,655 run files, beside the first
+        listings that scanned it again): the active index's pass checks every file against the
+        scan memo, then the session and children indexes are built from that memo."""
+        self._warming = True
+        try:
+            if self._use_active_index:
+                self._ensure_active_index()
+            self._ensure_session_index()
+            self._ensure_children_index()
+        finally:
+            self._warming = False
+
+    def index_build_in_progress(self) -> bool:
+        """True while the boot warm-up or an index build reads the folder. A host that serves
+        listings from a bounded thread pool waits for this to clear BEFORE taking a thread: a
+        listing that arrives meanwhile would otherwise hold a pool thread waiting for (trusted)
+        or scanning beside (verify) the build."""
+        with self._active_lock:
+            building = self._active_building
+        return bool(building or self._warming)
 
     def _ensure_session_index(self) -> None:
         if self._session_index is not None:
@@ -984,10 +1029,7 @@ class JsonFileRunStore(RunStore):
             index: Dict[str, Dict[str, Optional[str]]] = {}
             by_run: Dict[str, str] = {}
             self._load_scan_sidecar_once()
-            for p in self._base.glob("run_*.json"):
-                fields = self._scan_fields(p)
-                if fields is None:
-                    continue
+            for p, fields in self._index_build_rows():
                 sid = str(fields.get("session_id") or "").strip()
                 rid = self._run_id_from_path(p)
                 if not sid or not rid:
@@ -1552,7 +1594,17 @@ class JsonFileRunStore(RunStore):
             self._reconcile_marks = marks
             self._reconcile_last_full = self._active_built_at
             self._active_building = False
+        # The sidecar this pass may write lives in the folder and moves its mtime: when nothing
+        # else moved the folder since the pass began, that own write is not a reason for the
+        # next reconciliation (2026-12-12: a boot that builds this index first, then persists
+        # the memo it filled, reconciled again 60 s later for nothing).
+        dm0 = self._dir_mtime()
         self._maybe_persist_scan_memo()
+        dm1 = self._dir_mtime()
+        if dm1 != dm0 and dm0 == marks[1]:
+            with self._active_lock:
+                if self._reconcile_marks == marks:
+                    self._reconcile_marks = (marks[0], dm1)
         return True
 
     def _ensure_active_index(self) -> None:
@@ -1994,11 +2046,15 @@ class JsonFileRunStore(RunStore):
         with self._active_lock:
             built, building = self._active_built, self._active_building
         if not built:
-            if building:
-                return None  # the boot build is running: this call scans, as before
-            self._mark_journal_start()
-            if not self._build_active_index():
-                return None
+            if building and not self._trust_index:
+                return None  # verify: the boot build is running, this call scans as it would anyway
+            # Trusted: wait for the build in progress (the boot's), else build here. A listing
+            # that scanned beside the boot's pass paid a second full pass, both slower for the
+            # other (2026-12-12: 8-14 s for the first listings after a restart, 35,655 files).
+            self._ensure_active_index()
+            with self._active_lock:
+                if not self._active_built:
+                    return None
         else:
             self._sync_indexes()
         if not (self._active_built and self._memo_complete):
@@ -2055,6 +2111,33 @@ class JsonFileRunStore(RunStore):
                 self._ranked_cache = (version, items)
         return items
 
+    _ROOT_CUTS_MAX = 16
+
+    def _trusted_roots_without(self, excluded: frozenset, row_filter: Any = None, row_filter_key: Any = None) -> list:
+        """The turn roots of `_trusted_ranked()` whose `session_kind` is not in `excluded` and
+        that pass `row_filter` (when given, with the caller's `row_filter_key` naming it), in
+        the same order. Cut once per ranked list: the ranked list is rebuilt on every memo put
+        or pop (`_memo_version`), and this cut is keyed on that very list object, so it is
+        exactly as current as the ranked list itself."""
+        ranked = self._trusted_ranked()
+        key = (excluded, row_filter_key)
+        with self._scan_memo_lock:
+            hit = self._roots_without_cache.get(key)
+            if hit is not None and hit[0] is ranked:
+                return hit[1]
+        items = [
+            item for item in ranked
+            if is_turn_root(parent_run_id=item[3].get("parent_run_id"), role=item[3].get("role"))
+            and item[3].get("session_kind") not in excluded
+            and (row_filter is None or row_filter(item[3]))
+        ]
+        with self._scan_memo_lock:
+            self._roots_without_cache.pop(key, None)
+            self._roots_without_cache[key] = (ranked, items)
+            while len(self._roots_without_cache) > self._ROOT_CUTS_MAX:
+                self._roots_without_cache.pop(next(iter(self._roots_without_cache)), None)
+        return items
+
     def _trusted_matches(
         self,
         *,
@@ -2065,15 +2148,26 @@ class JsonFileRunStore(RunStore):
         automation_id: Any = None,
         role: Any = None,
         session_kind: Any = None,
+        exclude_session_kind: Any = None,
+        row_filter: Any = None,
+        row_filter_key: Any = None,
         oldest_first: bool = False,
     ):
         """`(token, run id, fields)` of the memo entries passing a listing's filters, in the
         scan's rank order (lazy)."""
-        ranked = self._trusted_ranked()
+        excluded = _excluded_kinds(exclude_session_kind)
+        # Only a NAMED filter goes into a kept cut (its key says which answers it gives); an
+        # unnamed one is applied row by row below, never inside a cut another listing reuses.
+        cut_filter = row_filter if row_filter_key is not None else None
+        cut = root_only and (bool(excluded) or cut_filter is not None)
+        ranked = self._trusted_roots_without(excluded, cut_filter, row_filter_key if cut_filter is not None else None) if cut else self._trusted_ranked()
         want_status = str(getattr(status, "value", status)) if status is not None else None
         want_wait = str(getattr(wait_reason, "value", wait_reason)) if wait_reason is not None else None
         want_wf = str(workflow_id) if workflow_id is not None else None
-        attributed = automation_id is not None or role is not None or session_kind is not None
+        # The attribution filters as sets, once per listing (`row_matches` re-parsed them for
+        # every memo entry: 0.5 s of a 35,655-entry automation listing).
+        wanted_attr = [(f, filter_values(w)) for f, w in (("automation_id", automation_id), ("role", role), ("session_kind", session_kind))]
+        wanted_attr = [(f, v) for f, v in wanted_attr if v is not None]
         for _mtime_ns, _name, rid, fields, token in (reversed(ranked) if oldest_first else ranked):
             if want_status is not None and fields.get("status") != want_status:
                 continue
@@ -2083,7 +2177,11 @@ class JsonFileRunStore(RunStore):
                 continue
             if root_only and not is_turn_root(parent_run_id=fields.get("parent_run_id"), role=fields.get("role")):
                 continue
-            if attributed and not row_matches(fields, automation_id=automation_id, role=role, session_kind=session_kind):
+            if wanted_attr and any(fields.get(f) not in v for f, v in wanted_attr):
+                continue
+            if excluded and fields.get("session_kind") in excluded:
+                continue
+            if row_filter is not None and not (cut and cut_filter is not None) and not row_filter(fields):
                 continue
             yield token, rid, fields
 
@@ -2319,11 +2417,22 @@ class JsonFileRunStore(RunStore):
         automation_id: Any = None,
         role: Any = None,
         session_kind: Any = None,
+        exclude_session_kind: Any = None,
+        row_filter: Any = None,
+        row_filter_key: Any = None,
     ) -> List[Dict[str, Any]]:
         """List lightweight run index rows without depending on full RunState consumers.
 
-        `root_only=True` returns turn roots (see `QueryableRunIndexStore`)."""
+        `root_only=True` returns turn roots (see `QueryableRunIndexStore`).
+        `exclude_session_kind` leaves out the rows whose `session_kind` it names (a value, a
+        comma-separated string or a list; a row without one is kept): with `root_only`, a
+        trusted listing then walks only the other turn roots. `row_filter(fields)`: a row is
+        listed only when it returns true (`fields`: the row's index fields, read-only); with
+        `root_only` and a hashable `row_filter_key` that names the predicate (the same key,
+        the same answers), a trusted listing walks a cut of the index made once per index
+        change, so its cost follows the rows it lists."""
         lim = max(1, int(limit or 100))
+        excluded = _excluded_kinds(exclude_session_kind)
         self._load_scan_sidecar_once()
         sid = str(session_id or "").strip() if session_id is not None else None
         candidates: Optional[List[Path]] = None
@@ -2346,6 +2455,8 @@ class JsonFileRunStore(RunStore):
                     filters = dict(
                         status=status, workflow_id=workflow_id, root_only=bool(root_only),
                         automation_id=automation_id, role=role, session_kind=session_kind,
+                        exclude_session_kind=excluded or None,
+                        row_filter=row_filter, row_filter_key=row_filter_key,
                     )
                     trusted_rows = self._trusted_index_rows(limit=lim, oldest_first=bool(oldest_first), **filters)
                     if self._trust_index:
@@ -2356,7 +2467,7 @@ class JsonFileRunStore(RunStore):
                 self._count_listing(False)
             paths = candidates if candidates is not None else list(self._base.glob("run_*.json"))
         indexed = sid is None and candidates is not None
-        ranked: list[tuple[int, Path]] = []
+        ranked: list[tuple[int, Path, Any]] = []
         for p in paths:
             try:
                 st = p.stat()
@@ -2365,20 +2476,22 @@ class JsonFileRunStore(RunStore):
                 if indexed:
                     self._drop_if_unchanged(self._run_id_from_path(p))
                 continue
-            ranked.append((mtime_ns, p))
+            ranked.append((mtime_ns, p, st))
         # mtime ranking approximates updated_at; oldest_first inverts so a
         # stall query's window keeps the OLDEST waits (0054 adversary P1-1).
         # The file name breaks ties so the index path and the glob path agree.
         ranked.sort(key=lambda x: (x[0], x[1].name), reverse=not oldest_first)
         if sid is None and not indexed:
-            self._scan_memo_prune({self._run_id_from_path(p) for _m, p in ranked})
+            self._scan_memo_prune({self._run_id_from_path(p) for _m, p, _st in ranked})
 
         out: List[Dict[str, Any]] = []
 
-        for _mtime_ns, p in ranked:
+        for _mtime_ns, p, st in ranked:
             # Memo-first (2026-07-15 scan-memo): index rows ARE the memo
             # fields — an index page over unchanged files parses nothing.
-            fields = self._verify_active_fields(p, status) if indexed else self._scan_fields(p)
+            # The stat just taken is the file's identity for the memo check
+            # (a second stat per file doubled the scan).
+            fields = self._verify_active_fields(p, status) if indexed else self._scan_fields(p, st=st)
             if fields is None:
                 continue
             if status is not None and fields.get("status") != str(getattr(status, "value", status)):
@@ -2390,6 +2503,10 @@ class JsonFileRunStore(RunStore):
             if bool(root_only) and not is_turn_root(parent_run_id=fields.get("parent_run_id"), role=fields.get("role")):
                 continue
             if not row_matches(fields, automation_id=automation_id, role=role, session_kind=session_kind):
+                continue
+            if excluded and fields.get("session_kind") in excluded:
+                continue
+            if row_filter is not None and not row_filter(fields):
                 continue
 
             out.append(self._index_row(self._run_id_from_path(p), fields))

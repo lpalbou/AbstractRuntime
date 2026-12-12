@@ -210,6 +210,9 @@ class QueryableRunIndexStore(Protocol):
         automation_id: Any = None,
         role: Any = None,
         session_kind: Any = None,
+        exclude_session_kind: Any = None,
+        row_filter: Any = None,
+        row_filter_key: Any = None,
     ) -> List[Dict[str, Any]]:
         """List lightweight run index rows (most recent first by default;
         `oldest_first=True` inverts the order — required for stall queries,
@@ -221,7 +224,13 @@ class QueryableRunIndexStore(Protocol):
         list). `root_only=True` returns TURN ROOTS: parent-less runs that are
         not automation controllers, plus automation occurrence runs — so a
         client folding root rows by session shows an automation's session as
-        a chat whose turns are its occurrences.
+        a chat whose turns are its occurrences. `exclude_session_kind` (same
+        forms) leaves out the rows of those session kinds (a row with none is
+        kept): a conversation listing does not walk automation occurrences.
+        `row_filter(row)` keeps only the rows it returns true for (the row's index
+        fields, read-only); `row_filter_key`, a hashable name of that predicate (the
+        same key, the same answers), lets a store keep the filtered cut of its index
+        between two changes of the index.
         """
         ...
 

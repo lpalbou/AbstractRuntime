@@ -928,9 +928,15 @@ class SqliteRunStore(RunStore):
         automation_id: Any = None,
         role: Any = None,
         session_kind: Any = None,
+        exclude_session_kind: Any = None,
+        row_filter: Any = None,
+        row_filter_key: Any = None,
     ) -> List[Dict[str, Any]]:
         """Index rows, column-only. `root_only=True` returns turn roots
-        (parent-less non-controller runs plus occurrence runs)."""
+        (parent-less non-controller runs plus occurrence runs).
+        `exclude_session_kind` leaves out the rows of those session kinds; `row_filter(row)`
+        keeps the rows it returns true for (applied after the query, which then reads every
+        matching row; `row_filter_key` is accepted for the interface and unused here)."""
         clauses: list[str] = []
         params: list[Any] = []
 
@@ -957,11 +963,29 @@ class SqliteRunStore(RunStore):
                 continue
             clauses.append(f"{column} IN ({', '.join('?' for _ in values)})")
             params.extend(sorted(values))
+        excluded = filter_values(exclude_session_kind)
+        if excluded:
+            clauses.append(f"(session_kind IS NULL OR session_kind NOT IN ({', '.join('?' for _ in excluded)}))")
+            params.extend(sorted(excluded))
 
         where = "WHERE " + " AND ".join(clauses) if clauses else ""
         lim = max(1, int(limit or 100))
         direction = "ASC" if oldest_first else "DESC"
-        return self._select_index_rows(where, params, f"updated_at {direction}", lim)
+        if row_filter is None:
+            return self._select_index_rows(where, params, f"updated_at {direction}", lim)
+        order = f"updated_at {direction}, run_id {direction}"  # a total order: chunks never skip or repeat a row
+        # The filter runs in Python: read the matching rows in bounded chunks, newest first, and
+        # stop once the page is full (never the whole index for a short page).
+        out: List[Dict[str, Any]] = []
+        chunk = max(200, lim * 4)
+        offset = 0
+        while len(out) < lim:
+            rows = self._select_index_rows(where, params, order, chunk, offset)
+            out.extend(r for r in rows if row_filter(r))
+            if len(rows) < chunk:
+                break
+            offset += chunk
+        return out[:lim]
 
     # The newest attempt of the highest occurrence index, served by
     # idx_runs_automation (automation_id, role, occurrence_index): one index
@@ -992,7 +1016,7 @@ class SqliteRunStore(RunStore):
         )
         return rows[0] if rows else None
 
-    def _select_index_rows(self, where: str, params: List[Any], order_sql: str, lim: int) -> List[Dict[str, Any]]:
+    def _select_index_rows(self, where: str, params: List[Any], order_sql: str, lim: int, offset: int = 0) -> List[Dict[str, Any]]:
         conn = self._db.connection()
         # Column-first (backlog 0068), and deliberately WITHOUT run_json in
         # the page query: fetching the multi-MB document column dominates the
@@ -1017,9 +1041,9 @@ class SqliteRunStore(RunStore):
             FROM runs
             {where}
             ORDER BY {order_sql}
-            LIMIT ?;
+            LIMIT ? OFFSET ?;
             """,
-            (*params, lim),
+            (*params, lim, int(offset)),
         ).fetchall()
 
         def _document_vars(run_id: str) -> Any:

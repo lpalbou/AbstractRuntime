@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from .base import LedgerStore, RunStore, mailbox_names_of
 from ..core.models import RunState, RunStatus, StepRecord, WaitReason
 from ..core.run_attribution import workspace_index_fields
-from ..core.run_attribution import automation_index_fields, is_turn_root, latest_occurrence_of, row_matches
+from ..core.run_attribution import automation_index_fields, filter_values, is_turn_root, latest_occurrence_of, row_matches
 from ..core.run_identity import verify_run_identity
 from ..core.run_lifecycle import run_lifecycle_index_fields
 
@@ -90,8 +90,12 @@ class InMemoryRunStore(RunStore):
         automation_id: Any = None,
         role: Any = None,
         session_kind: Any = None,
+        exclude_session_kind: Any = None,
+        row_filter: Any = None,
+        row_filter_key: Any = None,
     ) -> List[Dict[str, Any]]:
         lim = max(1, int(limit or 100))
+        excluded = filter_values(exclude_session_kind) or ()
         out: List[Dict[str, Any]] = []
 
         for run in self._runs.values():
@@ -105,6 +109,8 @@ class InMemoryRunStore(RunStore):
             if bool(root_only) and not is_turn_root(parent_run_id=run.parent_run_id, role=attribution["role"]):
                 continue
             if not row_matches(attribution, automation_id=automation_id, role=role, session_kind=session_kind):
+                continue
+            if excluded and attribution.get("session_kind") in excluded:
                 continue
 
             waiting = run.waiting
@@ -126,6 +132,8 @@ class InMemoryRunStore(RunStore):
                 }
             )
 
+        if row_filter is not None:
+            out = [r for r in out if row_filter(r)]
         out.sort(key=lambda r: str(r.get("updated_at") or ""), reverse=not oldest_first)
         return out[:lim]
 

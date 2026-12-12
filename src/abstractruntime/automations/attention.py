@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Mapping, Optional
 from ..core.models import RunState, RunStatus, WaitReason
 from ..core.vars import is_paused_vars
 from ..storage.artifacts import get_artifact_id, is_artifact_ref
-from .ledger import automation_records_newest_first
+from .ledger import automation_records_newest_first, automation_records_oldest_first
 
 ATTENTION_CURSOR_PREFIX = "att1:"
 
@@ -350,25 +350,39 @@ def list_attention(
     after_seq: int = 0,
     cursor: Optional[str] = None,
     limit: int = 50,
+    latest_seq: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Attention items with `seq > max(after_seq, cursor)`, OLDEST first.
 
     `Page = {items, next_cursor}`; `next_cursor` is the cursor of the last item
     returned when more items follow, else None. A client acknowledges only the
     cursor of the last item it displayed, so items it never showed stay unseen.
+    `latest_seq` (the controller's `attention_seq`, optional) lets the read choose its end:
+    when the page lies nearer the ledger's start than its end, it reads forwards and stops
+    once the page is full (2026-12-12: a summary of an automation never seen read its whole
+    ledger backwards, 4 to 5 MB each, to reach its oldest items).
     """
     floor = max(int(after_seq or 0), _cursor_seq(cursor))
     limit = max(1, min(int(limit), 500))
     items: List[Dict[str, Any]] = []
-    # Newest first, stopping at the first item at or below the floor: attention seqs grow in
-    # append order (one serial controller allocates them), so everything older is seen. The
-    # read covers the unseen part of the ledger only, never the whole history.
-    for rec in automation_records_newest_first(ledger_store, automation_id, "automation.completed"):
+    forwards = latest_seq is not None and floor + limit < int(latest_seq) - floor
+    if forwards:
+        # Oldest first, from the start: seqs grow in append order, so the first `limit + 1`
+        # items above the floor ARE the oldest ones (and say whether more follow).
+        records = automation_records_oldest_first(ledger_store, automation_id, "automation.completed")
+    else:
+        # Newest first, stopping at the first item at or below the floor: attention seqs grow in
+        # append order (one serial controller allocates them), so everything older is seen. The
+        # read covers the unseen part of the ledger only, never the whole history.
+        records = automation_records_newest_first(ledger_store, automation_id, "automation.completed")
+    for rec in records:
         p = rec["payload"]
         att = p.get("attention")
         if not isinstance(att, dict) or not int(att.get("seq") or 0):
             continue
         if int(att["seq"]) <= floor:
+            if forwards:
+                continue
             break
         item = {
             "kind": att.get("kind"),
@@ -388,6 +402,8 @@ def list_attention(
             item["email_result"] = att["email_result"]
             item["recipients"] = list(att.get("recipients") or ["self"])
         items.append(item)
+        if forwards and len(items) > limit:
+            break
     items.sort(key=lambda it: it["seq"])
     page = items[:limit]
     return {"items": page, "next_cursor": page[-1]["cursor"] if len(items) > limit else None}

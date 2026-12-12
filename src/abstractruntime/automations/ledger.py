@@ -163,6 +163,54 @@ def _ledger_records_newest_first(ledger_store: Any, run_id: str, *, contains: Tu
             yield record
 
 
+def automation_records_oldest_first(ledger_store: Any, automation_id: str, *names: str) -> Iterator[Dict[str, Any]]:
+    """`automation_records` lazily, in append order: stop iterating and the rest of the ledger is
+    never read (a JSONL ledger is read forwards, line by line, skipping unmatched lines unparsed)."""
+    from ..storage.json_files import JsonlLedgerStore
+
+    wanted = set(names)
+    contains = tuple(n.encode("ascii") for n in wanted) if wanted else (RECORD_PREFIX.encode("ascii"),)
+    inner = _innermost(ledger_store)
+    if not isinstance(inner, JsonlLedgerStore):
+        for rec in automation_records(ledger_store, automation_id, *names):
+            yield rec
+        return
+    path = inner._path(str(automation_id))
+    if not path.exists():
+        return
+    with open(path, "rb") as f:
+        for raw in f:
+            if not any(c in raw for c in contains):
+                continue
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                records = [json.loads(line)]
+            except json.JSONDecodeError:
+                # Concatenated objects on one line (a crashed writer): the same best-effort
+                # recovery as `JsonlLedgerStore.list` and the backwards reader.
+                decoder = json.JSONDecoder()
+                records, i = [], 0
+                while i < len(line):
+                    while i < len(line) and line[i].isspace():
+                        i += 1
+                    if i >= len(line):
+                        break
+                    try:
+                        obj, i = decoder.raw_decode(line, idx=i)
+                    except json.JSONDecodeError:
+                        break
+                    records.append(obj)
+            for record in records:
+                if not isinstance(record, dict):
+                    continue
+                name = record_name(record)
+                if name is None or (wanted and name not in wanted):
+                    continue
+                yield {"name": name, "payload": record_payload(record), "key": record.get("idempotency_key")}
+
+
 def _reverse_lines(path: Any, *, block: int = 65536) -> Iterator[bytes]:
     """The file's lines (split on b"\\n" only, the writer's discipline), last first.
 

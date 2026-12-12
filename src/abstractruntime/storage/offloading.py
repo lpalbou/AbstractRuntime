@@ -457,7 +457,7 @@ class OffloadingRunStore(RunStore):
             raise NotImplementedError("Inner RunStore does not support list_runs")
         return fn(status=status, wait_reason=wait_reason, workflow_id=workflow_id, limit=limit)
 
-    def list_run_index(self, *, status=None, workflow_id=None, session_id=None, root_only: bool = False, limit: int = 100, oldest_first: bool = False, automation_id=None, role=None, session_kind=None):  # type: ignore[override]
+    def list_run_index(self, *, status=None, workflow_id=None, session_id=None, root_only: bool = False, limit: int = 100, oldest_first: bool = False, automation_id=None, role=None, session_kind=None, exclude_session_kind=None, row_filter=None, row_filter_key=None):  # type: ignore[override]
         fn = getattr(self._inner, "list_run_index", None)
         if not callable(fn):
             raise NotImplementedError("Inner RunStore does not support list_run_index")
@@ -467,6 +467,9 @@ class OffloadingRunStore(RunStore):
             status=status, workflow_id=workflow_id, session_id=session_id, root_only=root_only,
             limit=limit, oldest_first=oldest_first,
             automation_id=automation_id, role=role, session_kind=session_kind,
+            # Only when asked: an inner store without it still serves every other listing.
+            **({"exclude_session_kind": exclude_session_kind} if exclude_session_kind is not None else {}),
+            **({"row_filter": row_filter, "row_filter_key": row_filter_key} if row_filter is not None else {}),
         )
 
     def session_kinds(self, session_id: str):

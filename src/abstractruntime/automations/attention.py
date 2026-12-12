@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Mapping, Optional
 from ..core.models import RunState, RunStatus, WaitReason
 from ..core.vars import is_paused_vars
 from ..storage.artifacts import get_artifact_id, is_artifact_ref
-from .ledger import automation_records_newest_first, automation_records_oldest_first
+from .ledger import automation_records_newest_first, automation_records_oldest_first, record_name, record_payload
 
 ATTENTION_CURSOR_PREFIX = "att1:"
 
@@ -343,6 +343,63 @@ def attention_cursor(seq: int) -> str:
     return f"{ATTENTION_CURSOR_PREFIX}{int(seq)}"
 
 
+def _attention_item(automation_id: str, p: Mapping[str, Any], att: Mapping[str, Any]) -> Dict[str, Any]:
+    item = {
+        "kind": att.get("kind"),
+        "automation_id": automation_id,
+        "run_id": p.get("run_id"),
+        "index": p.get("index"),
+        "at": p.get("finished_at") or p.get("at"),
+        "title": att.get("title"),
+        "seq": int(att["seq"]),
+        "cursor": attention_cursor(int(att["seq"])),
+    }
+    if att.get("body"):
+        item["body"] = att["body"]
+    # Delivery channels (definition schema v2 `notify.channels`; absent on older records).
+    item["channels"] = list(att.get("channels") or ["console"])
+    if "email_result" in att:
+        item["email_result"] = att["email_result"]
+        item["recipients"] = list(att.get("recipients") or ["self"])
+    return item
+
+
+def attention_page_by_rows(ledger_store: Any, automation_id: str, rows: Any, *, after_seq: int, latest_seq: int,
+                           limit: int = 50) -> Optional[Dict[str, Any]]:
+    """`list_attention(after_seq=, limit=)` read by row: `rows` is the controller's
+    `attention_rows` ({attention seq: ledger seq of its completed record}, kept by the decision
+    that allocated each item). Reads exactly the page's records (and one more, for
+    `next_cursor`), each by its ledger seq. None when one of them is not in `rows` (an item from
+    before the rows were kept, or a crash between a record and its save): read the ledger then."""
+    if not isinstance(rows, Mapping):
+        return None
+    # The backend's own record (as `list_attention` reads the file): the wrappers' rehydration of
+    # offloaded values is not what an attention item carries.
+    from .ledger import _innermost
+
+    getter = getattr(_innermost(ledger_store), "get_record_unresolved", None)
+    if not callable(getter):
+        return None
+    limit = max(1, min(int(limit), 500))
+    floor = int(after_seq or 0)
+    wanted = list(range(floor + 1, min(int(latest_seq), floor + limit + 1) + 1))
+    items: List[Dict[str, Any]] = []
+    for aseq in wanted:
+        lseq = rows.get(str(aseq))
+        if isinstance(lseq, bool) or not isinstance(lseq, int):
+            return None  # missing or malformed: not trusted
+        rec = getter(automation_id, lseq)
+        if not isinstance(rec, Mapping) or record_name(rec) != "automation.completed":
+            return None
+        p = record_payload(rec)
+        att = p.get("attention")
+        if not isinstance(att, dict) or int(att.get("seq") or 0) != aseq:
+            return None
+        items.append(_attention_item(automation_id, p, att))
+    page = items[:limit]
+    return {"items": page, "next_cursor": page[-1]["cursor"] if len(items) > limit else None}
+
+
 def list_attention(
     ledger_store: Any,
     automation_id: str,
@@ -384,24 +441,7 @@ def list_attention(
             if forwards:
                 continue
             break
-        item = {
-            "kind": att.get("kind"),
-            "automation_id": automation_id,
-            "run_id": p.get("run_id"),
-            "index": p.get("index"),
-            "at": p.get("finished_at") or p.get("at"),
-            "title": att.get("title"),
-            "seq": int(att["seq"]),
-            "cursor": attention_cursor(int(att["seq"])),
-        }
-        if att.get("body"):
-            item["body"] = att["body"]
-        # Delivery channels (definition schema v2 `notify.channels`; absent on older records).
-        item["channels"] = list(att.get("channels") or ["console"])
-        if "email_result" in att:
-            item["email_result"] = att["email_result"]
-            item["recipients"] = list(att.get("recipients") or ["self"])
-        items.append(item)
+        items.append(_attention_item(automation_id, p, att))
         if forwards and len(items) > limit:
             break
     items.sort(key=lambda it: it["seq"])
@@ -416,6 +456,7 @@ __all__ = [
     "UnresolvableReference",
     "attention_cursor",
     "is_interactive_wait",
+    "attention_page_by_rows",
     "list_attention",
     "normalize_occurrence_output",
     "notify_payload",

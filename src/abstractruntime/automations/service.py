@@ -20,9 +20,10 @@
 from __future__ import annotations
 
 import copy
+import json
 import os
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
 
 from ..core.models import RunState, RunStatus, WaitReason
 from ..session_history import HISTORY_REPLAY_MAX_TOKENS, ReplayedHistory, fold_history_window
@@ -400,6 +401,132 @@ def latest_occurrence(runtime: Any, automation_id: str, *, user_turn: bool = Tru
     return _finish_occurrence_row(runtime, row, controller)
 
 
+NOT_RECORDED = object()
+
+
+def _valid_summary(summary: Any) -> bool:
+    """A recorded summary a reader may trust (else it reads the ledger)."""
+    if summary is None:
+        return True
+    if not isinstance(summary, dict):
+        return False
+    if not isinstance(summary.get("index"), int) or not isinstance(summary.get("run_id"), str) or not isinstance(summary.get("status"), str):
+        return False
+    child = summary.get("child")
+    if child is not None:
+        tokens = child.get("context_used_tokens") if isinstance(child, dict) else "bad"
+        if not isinstance(child, dict) or not isinstance(child.get("answer"), str) or not (tokens is None or (isinstance(tokens, int) and not isinstance(tokens, bool))):
+            return False
+    return True
+
+
+def recorded_latest_occurrence(runtime: Any, controller: RunState) -> Any:
+    """`(row, child_facts)` of the newest occurrence from the controller's own state
+    (`occurrence_summary`, kept by every occurrence decision), with no ledger read; None when the
+    automation never had one; `NOT_RECORDED` when its state has no such record (a state written
+    before it existed, not yet backfilled) or a malformed one: the caller then reads the ledger
+    (`latest_occurrence`). `row` is `latest_occurrence(..., user_turn=False)` without `task`;
+    `child_facts` is `{answer, context_used_tokens}` of the occurrence's run when the decision that
+    completed it read that run, else None."""
+    from .ledger import OCCURRENCE_SUMMARY_KEY
+
+    state = state_of(controller)
+    if OCCURRENCE_SUMMARY_KEY not in state or not _valid_summary(state.get(OCCURRENCE_SUMMARY_KEY)):
+        return NOT_RECORDED
+    summary = state.get(OCCURRENCE_SUMMARY_KEY)
+    if summary is None:
+        return None
+    row = {k: copy.deepcopy(v) for k, v in summary.items() if k != "child"}
+    row["_prompt"] = None
+    row.setdefault("_last_at", None)
+    facts = summary.get("child")
+    return _finish_occurrence_row(runtime, row, controller), (dict(facts) if facts is not None else None)
+
+
+def _completed_records_with_seq(ledger_store: Any, automation_id: str) -> Iterator[Dict[str, Any]]:
+    """The ledger's `automation.completed` records with their `seq`, as stored: a JSONL ledger is
+    read forwards and only those lines are parsed (the others, the bulky admissions included, are
+    skipped unparsed); any other store is listed."""
+    from ..storage.json_files import JsonlLedgerStore
+    from .ledger import _innermost
+
+    inner = _innermost(ledger_store)
+    if not isinstance(inner, JsonlLedgerStore):
+        yield from ledger_store.list(automation_id)
+        return
+    path = inner._path(automation_id)
+    if not path.exists():
+        return
+    with open(path, "rb") as f:
+        for raw in f:
+            if b"automation.completed" not in raw:
+                continue
+            try:
+                rec = json.loads(raw)
+            except ValueError:
+                continue  # a damaged line: its item, if any, stays a hole (the reader reads the ledger)
+            if isinstance(rec, dict):
+                yield rec
+
+
+def backfill_automation_state(runtime: Any, automation_id: str) -> bool:
+    """The ONE fallback for automations created before the controller kept `occurrence_summary`
+    and `attention_rows`: compute what its state lacks from its ledger and the occurrence's run,
+    exactly as the decisions would have kept it, and record it. Run by the process that runs the
+    controllers (the runner, at its start), under the run's mutation lock, on a fresh load (so no
+    decision can interleave). True when it recorded something."""
+    from ..core.runtime import run_mutation_lock
+    from .controller import occurrence_child_facts
+    from .ledger import ANSWER_HEAD_MAX, ATTENTION_ROWS_KEY, ATTENTION_ROWS_MAX, OCCURRENCE_SUMMARY_KEY, record_name, record_payload
+
+    with run_mutation_lock(str(automation_id)):
+        controller = runtime.run_store.load(str(automation_id))
+        if controller is None:
+            return False
+        state = state_of(controller)
+        need_summary = OCCURRENCE_SUMMARY_KEY not in state or not _valid_summary(state.get(OCCURRENCE_SUMMARY_KEY))
+        need_rows = not isinstance(state.get(ATTENTION_ROWS_KEY), dict)
+        if state.get("intent") or not (need_summary or need_rows):
+            return False
+        if need_summary:
+            tail: List[Dict[str, Any]] = []
+            for rec in automation_records_newest_first(runtime.ledger_store, automation_id, *_OCCURRENCE_RECORDS):
+                tail.append(rec)
+                if rec["name"] == "automation.admitted":
+                    break
+            else:
+                tail = []
+            summary: Optional[Dict[str, Any]] = None
+            if tail:
+                rows: Dict[int, Dict[str, Any]] = {}
+                for rec in reversed(tail):
+                    _fold_occurrence_record(rows, rec)
+                row = rows[max(rows)]
+                summary = {k: v for k, v in row.items() if k != "_prompt"}
+                if row.get("status") in ("completed", "failed", "cancelled") and row.get("run_id"):
+                    child = runtime.run_store.load(str(row["run_id"]))
+                    if child is not None and child.status in (RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED):
+                        try:
+                            outcome = normalize_occurrence_output(child, artifact_store=runtime.artifact_store, lazy=True)
+                        except Exception:  # noqa: BLE001 - an unreadable answer: the reader reads the run
+                            outcome = None
+                        if outcome is not None:
+                            facts = occurrence_child_facts(child, outcome)
+                            summary["child"] = {"answer": facts["answer"][:ANSWER_HEAD_MAX], "context_used_tokens": facts["context_used_tokens"]}
+            state[OCCURRENCE_SUMMARY_KEY] = summary
+        if need_rows:
+            found: Dict[str, int] = {}
+            for rec in _completed_records_with_seq(runtime.ledger_store, str(automation_id)):
+                if not isinstance(rec, dict) or record_name(rec) != "automation.completed" or not isinstance(rec.get("seq"), int):
+                    continue
+                att = record_payload(rec).get("attention")
+                if isinstance(att, dict) and int(att.get("seq") or 0):
+                    found[str(int(att["seq"]))] = int(rec["seq"])
+            state[ATTENTION_ROWS_KEY] = dict(sorted(found.items(), key=lambda kv: int(kv[0]))[-ATTENTION_ROWS_MAX:])
+        runtime.run_store.save(controller)
+        return True
+
+
 # --- discussion --------------------------------------------------------------------------
 
 
@@ -693,7 +820,10 @@ def drive_automation(runtime: Any, automation_id: str, *, max_rounds: int = 50) 
 
 
 __all__ = [
+    "NOT_RECORDED",
     "adopt_legacy_schedule_projection",
+    "backfill_automation_state",
+    "recorded_latest_occurrence",
     "create_automation",
     "drive_automation",
     "get_automation",

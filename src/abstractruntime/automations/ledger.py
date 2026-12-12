@@ -319,6 +319,43 @@ def reconcile(run: RunState, *, run_store: Any, ledger_store: Any) -> bool:
     return True
 
 
+#: The controller state key holding the newest occurrence's row (`occurrence_summary`): the fold of
+#: its occurrence records (`service._fold_occurrence_record`), kept by every decision that appends
+#: one, in that decision's own delta (so a crash between the record and the save replays it).
+OCCURRENCE_SUMMARY_KEY = "occurrence_summary"
+#: Ledger seq of the `automation.completed` record of each attention item: `{str(attention seq):
+#: ledger seq}`. Set after the record's append (not in its delta): a crash in between leaves a
+#: hole, and a reader then reads the ledger as before.
+ATTENTION_ROWS_KEY = "attention_rows"
+ATTENTION_ROWS_MAX = 500
+#: The occurrence's answer kept with its summary (a list shows its first characters).
+ANSWER_HEAD_MAX = 1000
+_SUMMARY_RECORDS = ("automation.admitted", "automation.dispatched", "automation.retry_scheduled", "automation.completed")
+
+
+def _summary_after(state: Mapping[str, Any], name: str, payload: Mapping[str, Any], child_facts: Optional[Mapping[str, Any]]) -> Any:
+    """The `occurrence_summary` after this record, or `...` when it cannot be known (a record of
+    an occurrence whose admission predates the summary: the key stays as it is)."""
+    from .service import _fold_occurrence_record
+
+    prev = state.get(OCCURRENCE_SUMMARY_KEY)
+    rows: Dict[int, Dict[str, Any]] = {}
+    if name != "automation.admitted":
+        if not isinstance(prev, dict) or int(prev.get("index") or -1) != int(payload.get("index") or -2):
+            return ...
+        rows[int(prev["index"])] = {k: copy.deepcopy(v) for k, v in prev.items() if k != "child"}
+        rows[int(prev["index"])]["_prompt"] = None
+    _fold_occurrence_record(rows, {"name": name, "payload": dict(payload)})
+    row = rows.get(int(payload["index"]))
+    if row is None:
+        return ...
+    out = {k: v for k, v in row.items() if k != "_prompt"}
+    if name == "automation.completed" and child_facts is not None:
+        out["child"] = {"answer": str(child_facts.get("answer") or "")[:ANSWER_HEAD_MAX],
+                        "context_used_tokens": child_facts.get("context_used_tokens")}
+    return out
+
+
 def commit_decision(
     run: RunState,
     *,
@@ -331,10 +368,14 @@ def commit_decision(
     at: str,
     node_id: str = "automation",
     command_id: Optional[str] = None,
+    child_facts: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Steps 2 and 4-6 of the protocol (the caller reconciled and decided).
 
     Returns the decision payload — the existing one when `key` was already decided.
+    An occurrence record also updates `occurrence_summary` in the same delta; `child_facts`
+    (`{answer, context_used_tokens}` of the occurrence's run, given by the code that read it
+    when it completed) are kept with a completed occurrence's summary.
     """
     existing = find_by_idempotency_key(ledger_store, run.run_id, key)
     if existing is not None:
@@ -342,21 +383,32 @@ def commit_decision(
     state = state_of(run)
     version = int(state.get("state_version") or 0) + 1
     revision = int((delta.get("definition") or definition_of(run))["revision"])
-    payload: Dict[str, Any] = {
+    base: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "automation_id": run.run_id,
         "revision": revision,
         "at": at,
         "state_version": version,
-        "delta": copy.deepcopy(dict(delta)),
         **copy.deepcopy(dict(fields)),
     }
+    if name in _SUMMARY_RECORDS:
+        summary = _summary_after(state, name, base, child_facts)
+        if summary is not ...:
+            delta = {**dict(delta), "state": {**dict(delta.get("state") or {}), OCCURRENCE_SUMMARY_KEY: summary}}
+    payload: Dict[str, Any] = {**base, "delta": copy.deepcopy(dict(delta))}
     if command_id is not None:
         payload["command_id"] = command_id
     state["intent"] = {"key": key, "state_version": version}
     run_store.save(run)
-    ledger_store.append(_step_record(run, name=name, key=key, payload=payload, node_id=node_id, at=at))
+    seq = ledger_store.append(_step_record(run, name=name, key=key, payload=payload, node_id=node_id, at=at))
     _apply_delta(run, delta)
+    attention = fields.get("attention") if name == "automation.completed" else None
+    if isinstance(attention, dict) and int(attention.get("seq") or 0) and isinstance(seq, int):
+        rows = state.get(ATTENTION_ROWS_KEY) if isinstance(state.get(ATTENTION_ROWS_KEY), dict) else {}
+        rows = {**rows, str(int(attention["seq"])): int(seq)}
+        if len(rows) > ATTENTION_ROWS_MAX:  # the newest items: an older unseen range reads the ledger
+            rows = dict(sorted(rows.items(), key=lambda kv: int(kv[0]))[-ATTENTION_ROWS_MAX:])
+        state[ATTENTION_ROWS_KEY] = rows
     state["state_version"] = version
     state["intent"] = None
     run_store.save(run)

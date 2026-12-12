@@ -262,6 +262,16 @@ class JsonFileEventInbox:
         self._index_path = self.base_dir / "index.json"
         self._lock_path = self.base_dir / ".lock"
         self._lock = threading.RLock()
+        # The parsed index, valid while `index.json` is the file it was parsed from (its stat
+        # identity) — appends past it are re-read from their event files on every load (the
+        # crash repair, which also brings in another process's appends). `_unsaved`: receipts in
+        # memory only (the event files hold them durably); written out every INDEX_FLUSH_EVERY.
+        self._idx_cache: Optional[tuple] = None
+        self._unsaved = 0
+
+    #: Appends between two rewrites of `index.json` (2026-12-12: rewriting the whole receipt
+    #: index, 1.4 MB with an fsync, on every append cost 23 ms under the inbox lock).
+    INDEX_FLUSH_EVERY = 64
 
     def __repr__(self) -> str:
         return f"JsonFileEventInbox({str(self.base_dir)!r})"
@@ -291,11 +301,35 @@ class JsonFileEventInbox:
     def _event_path(self, seq: int) -> Path:
         return self._events_dir / f"{int(seq):012d}.json"
 
-    def _load_index(self) -> Dict[str, Any]:
+    def _index_token(self) -> Optional[tuple]:
         try:
-            idx = json.loads(self._index_path.read_text(encoding="utf-8"))
+            st = self._index_path.stat()
         except FileNotFoundError:
-            idx = {}
+            return None
+        return (st.st_ino, st.st_size, st.st_mtime_ns)
+
+    def _save_index(self, idx: Dict[str, Any]) -> None:
+        _atomic_write_json(self._index_path, idx)
+        self._idx_cache = (self._index_token(), idx)
+        self._unsaved = 0
+
+    def _load_index(self) -> Dict[str, Any]:
+        """The receipt index (call under `_FileLock`). Parsed only when `index.json` changed since
+        this object last parsed or wrote it; then completed from the event files past its
+        `next_seq` (this process's unsaved appends are already in it; another process's, or a
+        crash's, are read from their files). Every append's event file is written and fsynced
+        before it is acknowledged, so the files, not `index.json`, are the durable record."""
+        token = self._index_token()
+        cached = self._idx_cache
+        if cached is not None and cached[0] == token:
+            idx = cached[1]
+        else:
+            try:
+                idx = json.loads(self._index_path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                idx = {}
+            self._idx_cache = (token, idx)
+            self._unsaved = 0
         idx.setdefault("next_seq", 1)
         idx.setdefault("event_ids", {})
         idx.setdefault("dedupe", {})
@@ -315,7 +349,9 @@ class JsonFileEventInbox:
             idx["next_seq"] = int(rec["seq"]) + 1
             repaired = True
         if repaired:
-            _atomic_write_json(self._index_path, idx)
+            self._unsaved += 1
+            if self._unsaved >= self.INDEX_FLUSH_EVERY:
+                self._save_index(idx)
         return idx
 
     # -- API -------------------------------------------------------------------------------
@@ -348,7 +384,9 @@ class JsonFileEventInbox:
             if dedupe_key:
                 idx["dedupe"].setdefault(stream, {})[dedupe_key] = seq
             idx["next_seq"] = seq + 1
-            _atomic_write_json(self._index_path, idx)
+            self._unsaved += 1
+            if self._unsaved >= self.INDEX_FLUSH_EVERY:
+                self._save_index(idx)
             return AppendResult(seq=seq, event_id=event_id, duplicate=False, record=copy.deepcopy(rec))
 
     def get(self, event_id):
@@ -404,6 +442,12 @@ class JsonFileEventInbox:
         with self._FileLock(self):
             return int(self._load_index()["next_seq"]) - 1
 
+    def event_ids(self) -> Dict[str, int]:
+        """`{event id: sequence}` of every event ever received (pruned ones included), as the
+        index knows it now (its unsaved receipts included: never read `index.json` directly)."""
+        with self._FileLock(self):
+            return {str(k): int(v) for k, v in self._load_index()["event_ids"].items()}
+
     def prune(self, *, retention: Any = None, protect_after_seq: Optional[int] = None, now: Optional[datetime] = None) -> Dict[str, Any]:
         """Delete stored event files per `retention` (see the module doc); returns a report.
 
@@ -411,7 +455,12 @@ class JsonFileEventInbox:
         and a pruned message is never appended again."""
         policy = EventInboxRetention.from_value(retention)
         with self._FileLock(self):
-            head = int(self._load_index()["next_seq"]) - 1
+            idx = self._load_index()
+            if self._unsaved:
+                # The receipts must be in `index.json` before any event file goes: a pruned
+                # event's receipt is all that keeps its id from being appended again.
+                self._save_index(idx)
+            head = int(idx["next_seq"]) - 1
             records: List[Dict[str, Any]] = []
             for path in sorted(self._events_dir.glob("*.json")):
                 try:

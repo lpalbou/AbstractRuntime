@@ -573,6 +573,10 @@ def initial_state(definition: Mapping[str, Any], *, trigger_state: Mapping[str, 
         "exhausted": bool(trigger_state.get("exhausted")),
         "manual_pending": None,
         "last_outcome": None,
+        # What a list shows of the automation, kept where it is produced (automations.ledger
+        # `commit_decision`): the newest occurrence's row and each attention item's ledger row.
+        "occurrence_summary": None,
+        "attention_rows": {},
         # Decision in flight (see automations.ledger): the key of the decision
         # about to be appended, so reconciliation is an exact key lookup.
         "intent": None,

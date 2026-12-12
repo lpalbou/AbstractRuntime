@@ -39,6 +39,9 @@ class InMemoryRunStore(RunStore):
         verify_run_identity(stored, run)
         return stored, False
 
+    def has_run(self, run_id: str) -> bool:
+        return str(run_id) in self._runs
+
     def load(self, run_id: str) -> Optional[RunState]:
         return self._runs.get(run_id)
 

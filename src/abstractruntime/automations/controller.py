@@ -129,8 +129,7 @@ class Turn:
     def reconcile(self) -> None:
         reconcile(self.run, run_store=self.run_store, ledger_store=self.ledger_store)
 
-    def decide(self, name: str, discriminator: Any, *, fields: Dict[str, Any], state: Dict[str, Any], node_id: str,
-               child_facts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def decide(self, name: str, discriminator: Any, *, fields: Dict[str, Any], state: Dict[str, Any], node_id: str) -> Dict[str, Any]:
         return commit_decision(
             self.run,
             run_store=self.run_store,
@@ -141,7 +140,6 @@ class Turn:
             delta={"state": state},
             at=self.now,
             node_id=node_id,
-            child_facts=child_facts,
         )
 
 
@@ -1064,22 +1062,9 @@ def dispatch(turn: Turn) -> Optional[Effect]:
 # --- record_outcome ------------------------------------------------------------------------------
 
 
-def occurrence_child_facts(child: Any, outcome: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """What a list shows of a finished occurrence's run, kept with the controller's summary by the
-    decision that completes it: the run's answer (`normalize_occurrence_output`, the same value a
-    reader derives from the run) and the history size its inputs recorded
-    (`vars._runtime.session_history.replayed_tokens`, None when unrecorded)."""
-    vars_ = getattr(child, "vars", None)
-    runtime_ns = vars_.get("_runtime") if isinstance(vars_, dict) else None
-    note = runtime_ns.get("session_history") if isinstance(runtime_ns, dict) else None
-    n = note.get("replayed_tokens") if isinstance(note, dict) else None
-    tokens = n if isinstance(n, int) and not isinstance(n, bool) and n >= 0 else None
-    return {"answer": str((outcome or {}).get("answer") or ""), "context_used_tokens": tokens}
-
-
 def complete_occurrence(turn: Turn, *, status: str, outcome: Optional[Dict[str, Any]], node_id: str,
                         quiet: bool = False, extra_state: Optional[Dict[str, Any]] = None,
-                        child_facts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                        child: Any = None) -> Dict[str, Any]:
     """The single `automation.completed` decision (and attention allocation) of an occurrence.
 
     A failed one records its reason as `error`. `quiet`: no attention item (nobody is notified
@@ -1123,8 +1108,13 @@ def complete_occurrence(turn: Turn, *, status: str, outcome: Optional[Dict[str, 
         "status": status,
         "attempts": int(pending["attempt"]),
         "finished_at": turn.now,
+        # What a list card shows of it besides (`service.latest_occurrence_card`); a state written
+        # by an older runtime lacks `fired_at`, and a reader then reads the ledger.
+        "fired_at": (pending.get("envelope") or {}).get("fired_at"),
+        "notify": copy.deepcopy(notify),
+        "not_started": bool((outcome or {}).get("not_started")),
     }
-    return turn.decide(
+    decided = turn.decide(
         "automation.completed",
         int(pending["index"]),
         fields={
@@ -1145,8 +1135,30 @@ def complete_occurrence(turn: Turn, *, status: str, outcome: Optional[Dict[str, 
         state={"pending_occurrence": None, "last_outcome": last_outcome, "attention_seq": seq,
                **({"exhausted": True} if definition.get("one_shot") else {}), **(extra_state or {})},
         node_id=node_id,
-        child_facts=child_facts,
     )
+    if child is not None:
+        record_occurrence_excerpt(turn, child, outcome)
+    return decided
+
+
+def record_occurrence_excerpt(turn: Turn, child: Any, outcome: Optional[Dict[str, Any]]) -> None:
+    """`occurrence_excerpt` = `{run_id, excerpt, context_used_tokens}` of the run that just completed:
+    what a list card shows of its answer, kept in the controller's state AFTER the decision (never
+    in a ledger record: the answer stays the run's own, gone when the run is deleted). A crash
+    before this save leaves the previous run's excerpt (another run id) or none: a reader then
+    reads the run."""
+    from .attention import EXCERPT_MAX, context_used_tokens
+
+    turn.state[OCCURRENCE_EXCERPT_KEY] = {
+        "run_id": str(child.run_id),
+        "excerpt": str((outcome or {}).get("answer") or "")[:EXCERPT_MAX],
+        "context_used_tokens": context_used_tokens(child),
+    }
+    turn.run_store.save(turn.run)
+
+
+#: Controller state key of `record_occurrence_excerpt` (one writer: the completing controller).
+OCCURRENCE_EXCERPT_KEY = "occurrence_excerpt"
 
 
 def workflow_not_installed_reason(workflow_id: Any) -> str:
@@ -1185,7 +1197,7 @@ def record_outcome(turn: Turn) -> str:
         return "next"
     if pending is None or pending.get("phase") != "dispatched":
         return "next"  # already recorded (a replayed step)
-    child_facts: Optional[Dict[str, Any]] = None  # set when the occurrence's run was read
+    completed_child: Any = None  # the occurrence's run, when it was read terminal
     delivered = turn.run.vars.get("_temp", {}).get("automation_dispatch") if isinstance(turn.run.vars.get("_temp"), dict) else None
     absorbed = delivered.get("absorbed_failure") if isinstance(delivered, dict) else None
     details = delivered.get("details") if isinstance(delivered, dict) and isinstance(delivered.get("details"), dict) else {}
@@ -1220,13 +1232,13 @@ def record_outcome(turn: Turn) -> str:
             if child.status not in TERMINAL:
                 return "dispatch"
             outcome = normalize_occurrence_output(child, artifact_store=turn.artifact_store)
-            child_facts = occurrence_child_facts(child, outcome)
+            completed_child = child
             if outcome["success"]:
-                complete_occurrence(turn, status="completed", outcome=outcome, node_id="record_outcome", child_facts=child_facts)
+                complete_occurrence(turn, status="completed", outcome=outcome, node_id="record_outcome", child=child)
                 return "next"
             cancelled = child.status == RunStatus.CANCELLED or bool(pending.get("stop_requested"))
     if cancelled:
-        complete_occurrence(turn, status="cancelled", outcome=outcome, node_id="record_outcome", child_facts=child_facts)
+        complete_occurrence(turn, status="cancelled", outcome=outcome, node_id="record_outcome", child=completed_child)
         return "next"
     retry = pending.get("retry") or {"max_attempts": 1}
     attempt = int(pending["attempt"])
@@ -1250,7 +1262,7 @@ def record_outcome(turn: Turn) -> str:
             node_id="record_outcome",
         )
         return "next"
-    complete_occurrence(turn, status="failed", outcome=outcome, node_id="record_outcome", child_facts=child_facts)
+    complete_occurrence(turn, status="failed", outcome=outcome, node_id="record_outcome", child=completed_child)
     return "next"
 
 

@@ -20,6 +20,10 @@ class RunStore(ABC):
     @abstractmethod
     def load(self, run_id: str) -> Optional[RunState]: ...
 
+    def has_run(self, run_id: str) -> bool:
+        """Whether the run exists (a store answers it without loading the run where it can)."""
+        return self.load(run_id) is not None
+
     def create_if_absent(self, run: RunState) -> Tuple[RunState, bool]:
         """Atomically create `run` unless a run with its id exists.
 

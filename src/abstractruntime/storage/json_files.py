@@ -1564,15 +1564,26 @@ class JsonFileRunStore(RunStore):
             if self._active_built:
                 self._maybe_rescan_active_index()
                 return
-        self._mark_journal_start()
-        if not self._build_active_index():
+        deadline = time.monotonic() + 300.0
+        while True:
+            self._mark_journal_start()
+            if self._build_active_index():
+                return
             # Another thread is building: wait for it rather than serve nothing.
-            deadline = time.monotonic() + 300.0
             while time.monotonic() < deadline:
                 with self._active_lock:
-                    if self._active_built and not self._active_building:
-                        return
+                    if not self._active_building:
+                        break
                 time.sleep(0.005)
+            else:
+                return
+            with self._active_lock:
+                if self._active_built:
+                    return
+            # That pass ended without an index (the creation log was rewritten while it
+            # ran, `_sync_indexes`): build here. Waiting on for `_active_built` waited for
+            # a build nobody was going to run, for the whole 300 s (2026-12-12: a host
+            # that warms the indexes beside its first listings met it at start).
 
     def rescan_active_index(self) -> None:
         """Reconcile the active index with the directory NOW, in the caller's

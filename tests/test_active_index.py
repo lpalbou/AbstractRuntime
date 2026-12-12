@@ -385,6 +385,47 @@ def test_a_save_during_the_first_build_is_neither_blocked_nor_lost(tmp_path: Pat
     assert store._active_index == set()
 
 
+def test_a_caller_waiting_for_a_build_that_ends_without_an_index_builds_it(tmp_path: Path, monkeypatch) -> None:
+    """Two callers need the index at once (a host warms it beside its first listings). The second
+    waits for the first one's pass; when the creation log was rewritten while that pass ran, the
+    pass ends with no index built, and the waiting caller builds it. It used to wait on for a
+    build nobody was going to run, until its 300 s deadline."""
+    store = JsonFileRunStore(tmp_path)
+    active = _mk(store, status=RunStatus.RUNNING)
+    store = JsonFileRunStore(tmp_path)  # a restarted store: no index built yet
+    original = store._scan_active_ids
+    in_scan = threading.Event()
+    release = threading.Event()
+    calls: List[str] = []
+
+    def held_scan():
+        calls.append(threading.current_thread().name)
+        if len(calls) == 1:
+            in_scan.set()
+            assert release.wait(10)
+            # What `_sync_indexes` does when it finds the creation log rewritten during the pass.
+            with store._journal_lock:
+                store._journal_offset = None
+        return original()
+
+    monkeypatch.setattr(store, "_scan_active_ids", held_scan)
+    first = threading.Thread(target=store._ensure_active_index, name="first", daemon=True)
+    first.start()
+    assert in_scan.wait(10)
+    second = threading.Thread(target=store._ensure_active_index, name="second", daemon=True)
+    second.start()
+    time.sleep(0.1)  # the second is waiting for the first one's pass
+    assert second.is_alive()
+    release.set()
+    first.join(10)
+    second.join(10)
+    assert not first.is_alive()
+    assert not second.is_alive(), "the waiting caller never came back"
+    assert calls == ["first", "second"]
+    assert store._active_built
+    assert _rows(store, status=RunStatus.RUNNING, limit=10) == [active.run_id]
+
+
 def test_due_wait_listing_through_the_index_equals_the_scan(tmp_path: Path) -> None:
     """Review 2 P1-3: the runner's `list_due_wait_until` scanned the whole folder on every poll."""
     store = JsonFileRunStore(tmp_path)

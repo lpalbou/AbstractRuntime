@@ -41,7 +41,7 @@ from ..triggers.cloudevents import ensure_cloudevent_attributes, to_cloudevent
 from ..triggers.manual import manual_event_id
 from ..triggers.protocol import format_timestamp, parse_timestamp
 from ..triggers.registry import get_trigger_adapter
-from .attention import EXCERPT_MAX, context_used_tokens, normalize_occurrence_output, notify_payload, resolve_strict
+from .attention import EXCERPT_MAX, NOTIFY_TITLE_MAX, context_used_tokens, normalize_occurrence_output, notify_payload, resolve_strict
 from .ledger import (
     append_observation,
     commit_decision,
@@ -1143,18 +1143,19 @@ def complete_occurrence(turn: Turn, *, status: str, outcome: Optional[Dict[str, 
 # --- what a list card reads of `last_outcome` -------------------------------------------------
 # `complete_occurrence` writes `last_outcome` = {run_id, index, status, attempts, finished_at,
 # fired_at, notify, not_started} through the completing decision's delta. Every value is bounded:
-# `notify` is `card_notify(...)`, never a notification body (the notification itself is the
-# completed record's own `notify` / `attention` fields, the occurrence's answer is its run's).
+# `notify` is `card_notify(...)`, never a notification body (the notification itself, whole, is
+# the completed record's own `notify` / `attention` fields; where the answer is stored is the
+# table in docs/automations.md, "What a list card reads").
 
 
 def card_notify(notify: Optional[Mapping[str, Any]]) -> Optional[Dict[str, str]]:
-    """What a list card carries of an occurrence's notification: `{title}` (at most `EXCERPT_MAX`
-    characters), None when the occurrence was quiet. Never the body: with `notify: true` the body
+    """What a list card carries of an occurrence's notification: `{title}` (at most
+    `NOTIFY_TITLE_MAX` characters), None when the occurrence was quiet. Never the body: with `notify: true` the body
     is the whole answer, which a card shows as its excerpt (`occurrence_excerpt`) and the
     occurrence page and attention items serve in full."""
     if not isinstance(notify, Mapping):
         return None
-    return {"title": str(notify.get("title") or "")[:EXCERPT_MAX]}
+    return {"title": str(notify.get("title") or "")[:NOTIFY_TITLE_MAX]}
 
 
 def outcome_is_recorded(last_outcome: Any) -> bool:
@@ -1167,8 +1168,8 @@ def outcome_is_recorded(last_outcome: Any) -> bool:
 def record_occurrence_excerpt(turn: Turn, child: Any, outcome: Optional[Dict[str, Any]]) -> None:
     """`occurrence_excerpt` = `{run_id, excerpt, context_used_tokens}` of the run that just completed
     (declared with the state's fields: `models.AutomationState`). Saved in the controller's state
-    AFTER the decision, outside any delta, so in no decision record (the answer stays the
-    run's own). A crash before this save leaves the previous run's excerpt (another run id) or
+    AFTER the decision, outside any delta, so in no decision record (this release adds no copy
+    of the answer to the ledger; docs/automations.md lists where the answer is stored). A crash before this save leaves the previous run's excerpt (another run id) or
     none: a reader then reads the run. Readers serve it only for that run id and only while the
     run exists; it stays in the state file until the next completion replaces it (nothing in
     the runtime deletes occurrence runs, so no other moment removes it)."""
@@ -1306,8 +1307,10 @@ def occurrence_in_flight(phase: str, attempt: int) -> Optional[Tuple[str, int]]:
     `phase` is `pending_occurrence.phase` (set by the `automation.admitted`, `.dispatched` and
     `.retry_scheduled` records) and `attempt` its `attempt`: the attempt dispatched, or during a
     backoff the NEXT one (one past the attempt that failed). `attempts` is 1 when admitted, the
-    dispatched attempt while running, still the failed attempt during the backoff. The one rule
-    of the state's card (`service._card_from_state`) and the ledger's (`_fold_occurrence_record`)."""
+    dispatched attempt while running, still the failed attempt during the backoff. The state's
+    card (`service._card_from_state`) reads it; the ledger's fold (`_fold_occurrence_record`) uses
+    it for the admitted and dispatched records and keeps the failed attempt on a retry's record, so
+    the two cross-check (the conftest card invariant, `test_attempts_during_a_backoff`)."""
     status = _PHASE_STATUS.get(str(phase))
     if status is None:
         return None

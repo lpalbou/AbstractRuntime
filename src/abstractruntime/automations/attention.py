@@ -72,6 +72,10 @@ def _resolve_ref_once(value: Any, *, artifact_store: Any) -> Any:
 #: The characters of an occurrence's answer a list card shows (`GET /automations` `excerpt`).
 EXCERPT_MAX = 280
 
+#: The characters of a notification's title a list card carries (`last_outcome.notify.title`,
+#: `controller.card_notify`); the notification's own record keeps it whole.
+NOTIFY_TITLE_MAX = 280
+
 
 def context_used_tokens(run: Any) -> Optional[int]:
     """The token size of the session history the occurrence was handed, as its own run recorded it
@@ -428,6 +432,7 @@ def list_attention(
 
 __all__ = [
     "EXCERPT_MAX",
+    "NOTIFY_TITLE_MAX",
     "context_used_tokens",
     "ANSWER_PAYLOADS",
     "ATTENTION_CURSOR_PREFIX",

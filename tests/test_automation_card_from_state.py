@@ -20,7 +20,7 @@ import pytest
 
 from automation_harness import Clock, at, create, make_runtime, make_stores
 from abstractruntime.automations import service as S
-from abstractruntime.automations.attention import EXCERPT_MAX, context_used_tokens
+from abstractruntime.automations.attention import EXCERPT_MAX, NOTIFY_TITLE_MAX, context_used_tokens
 from abstractruntime.automations.controller import OCCURRENCE_EXCERPT_KEY
 
 TIMES = [f"2026-01-01T00:{2 * i:02d}:00+00:00" for i in range(8)]
@@ -176,11 +176,28 @@ def test_a_long_notified_answer_is_never_copied_into_the_state_or_a_delta(tmp_pa
     assert len(json.dumps(state)) < 1_000 + EXCERPT_MAX, len(json.dumps(state))
 
 
+def test_attempts_during_a_backoff(tmp_path, monkeypatch) -> None:
+    """Attempt 1 failed, attempt 2 waits for its retry time: the state's card, the ledger's card
+    and the occurrence page all say `backoff` with 1 attempt (the state's own `attempt` is 2)."""
+    rs, ls = make_stores("json", tmp_path)
+    rt = make_runtime(rs, ls)
+    clock = Clock(monkeypatch)
+    aid = create(rt, clock, workflow_id="flaky", input_data={"prompt": "p", "fail_until": 2})
+    at(rt, clock, aid, TIMES[0])
+    pending = rt.run_store.load(aid).vars["_runtime"]["automation"]["pending_occurrence"]
+    assert pending["phase"] == "backoff" and pending["attempt"] == 2
+    card = S._card_from_state(rt.run_store.load(aid))
+    assert (card["status"], card["attempts"]) == ("backoff", 1)
+    assert (_ledger_card(rt, aid)["status"], _ledger_card(rt, aid)["attempts"]) == ("backoff", 1)
+    row = S.list_occurrences(rt, aid, limit=1)["items"][0]
+    assert (row["status"], row["attempts"]) == ("backoff", 1)
+
+
 def test_card_notify_is_bounded() -> None:
     from abstractruntime.automations.controller import card_notify
 
     assert card_notify(None) is None
-    assert card_notify({"title": "T" * 5000, "body": "B" * 5000}) == {"title": "T" * EXCERPT_MAX}
+    assert card_notify({"title": "T" * 5000, "body": "B" * 5000}) == {"title": "T" * NOTIFY_TITLE_MAX}
 
 
 def test_has_run_without_loading(tmp_path) -> None:

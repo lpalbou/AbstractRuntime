@@ -919,13 +919,21 @@ What a list card reads of the controller's state, and its rules (`models.Automat
 
 - `last_outcome` = `{run_id, index, status, attempts, finished_at, fired_at, notify, not_started}`, written by the
   completing decision (in its delta, so the ledger replays it). Bounded values only: `notify` is `{title}` (at most
-  `EXCERPT_MAX` characters) or `None`. The notification itself (title and whole body) is the completed record's own
-  `notify` and `attention` fields; the answer is the occurrence run's.
+  `NOTIFY_TITLE_MAX`, 280 characters) or `None`, never the notification's body.
 - `occurrence_excerpt` = `{run_id, excerpt, context_used_tokens}`: the first `EXCERPT_MAX` (280) characters of the
   answer of the run that completed last. The one field written outside the decision protocol: saved after the
   completing decision, never in a delta or any decision record. A reader serves it only for that run id and only
-  while the run exists (`RunStore.has_run`); otherwise it reads the run. It stays in the controller's state until the
-  next completion replaces it (the runtime never deletes occurrence runs; a host that does leaves it there, unserved).
+  while the run exists (`RunStore.has_run`); otherwise it reads the run.
+
+Where an occurrence's answer is stored:
+
+| Where | What | Removed when |
+|---|---|---|
+| the occurrence run's file | the whole answer (its output) | the run is deleted |
+| the occurrence run's own ledger | the whole answer | not by a store-level delete of the run |
+| the controller's ledger, the `resume` record of its `dispatch` node | the whole answer, for every occurrence (the subworkflow result; as in 0.25.0) | never (append-only) |
+| the controller's ledger, the `automation.completed` record | the whole answer, only with `notify: true` (the notification's body, in `notify` and `attention`; as in 0.25.0) | never (append-only) |
+| the controller's state, `occurrence_excerpt` (new in this release) | the first 280 characters of the newest completion | replaced at the next completion; not served once its run is gone |
 
 Status is, in order of precedence: `archived` (the definition has `archived_at`, whatever state the controller
 ended in), `failed` (the controller run failed and the host has not brought it back yet, or it was cancelled without being

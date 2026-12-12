@@ -275,8 +275,7 @@ def _fold_occurrence_record(rows: Dict[int, Dict[str, Any]], rec: Mapping[str, A
         if p["run_id"] not in row["run_ids"]:
             row["run_ids"].append(p["run_id"])
     elif rec["name"] == "automation.retry_scheduled":
-        # The state's `attempt` during a backoff is the next one (`occurrence_in_flight`).
-        row["status"], row["attempts"] = occurrence_in_flight("backoff", int(row["attempts"]) + 1)
+        row["status"] = "backoff"  # `attempts` stays the attempt that failed
     else:
         row.update(
             status=p["status"],

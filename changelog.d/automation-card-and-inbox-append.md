@@ -3,20 +3,23 @@
 - **An automation's list card from its controller's own records** (`automations/service.py`
   `latest_occurrence_card`, `controller.py`). The newest occurrence is `pending_occurrence` while one is in flight,
   else `last_outcome`, which the completing decision now also gives `fired_at`, `notify` and `not_started`, in its
-  own delta. `last_outcome.notify` is `{title}` (at most 280 characters) or null, never a notification body
+  own delta. `last_outcome.notify` is `{title}` (at most `NOTIFY_TITLE_MAX`, 280 characters) or null, never a notification body
   (`controller.card_notify`): with `notify: true` the body is the whole answer, which the completed record already
   keeps in its own `notify` and `attention` fields. The ledger's tail is read only when the state cannot say the card
   exactly: a decision in flight, a stopped controller with an occurrence pending, or a `last_outcome` written by an
   older runtime (no `fired_at`, `controller.outcome_is_recorded`), so a decision by an older runtime reads as "not
   recorded", never as a stale card; the next decision by this runtime records the facts again. The tests check,
   after every decision of the automation suite, that the card from the state equals the card from the ledger.
-  `controller.occurrence_in_flight` is the one rule for an occurrence in flight's status and attempts, used by the
-  state's card and the ledger's fold.
+  `controller.occurrence_in_flight` is the state's rule for an occurrence in flight's status and attempts; the
+  ledger's fold keeps its own backoff line, so the two cross-check.
 - **`occurrence_excerpt`** (`controller.py` `record_occurrence_excerpt`, declared in `models.AutomationState`):
   `{run_id, excerpt, context_used_tokens}` of the run that just completed, saved in the controller's state after the
   decision, never in a delta or a decision record. A reader serves it only for that run id while the run exists; it
   stays in the state until the next completion replaces it. `EXCERPT_MAX` (280) and `context_used_tokens(run)` are
-  the one rule (`automations/attention.py`).
+  the one rule (`automations/attention.py`). It is the only new place an answer is stored: the whole answer stays
+  in the occurrence run's file and its own ledger, in the controller ledger's `resume` record of `dispatch` (every
+  occurrence) and, with `notify: true`, in the `automation.completed` record, all as in 0.25.0 (the table in
+  `docs/automations.md`).
 - **`RunStore.has_run(run_id)`**: whether a run exists without loading it (one stat on the JSON-file store).
 
 ### Changed

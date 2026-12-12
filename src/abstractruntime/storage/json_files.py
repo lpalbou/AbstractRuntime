@@ -346,6 +346,9 @@ class JsonFileRunStore(RunStore):
         # the save() hot path.
         self._scan_dirty = 0
         self._scan_last_persist = time.monotonic()
+        # (memo version, sidecar stat token) of this store's last write: `_persist_scan_memo`
+        # does not write the same memo over the same file again.
+        self._scan_persisted: Optional[tuple[int, tuple[int, int, int]]] = None
         # TRUSTED RUN INDEX (2026-10-26, the gateway's idle core, backlog 1054): every
         # listing that is not RUNNING/WAITING or session-scoped globbed + stat()ed the whole
         # folder (11,500 files) to re-check the memo above, and under contention each stat
@@ -503,14 +506,25 @@ class JsonFileRunStore(RunStore):
                 self._memo_active.add(rid)
             else:
                 self._memo_active.discard(rid)
-            # Only NEW rids count as persist-worthy dirt (adversarial
-            # review 2026-08-19, F3): an active run's row goes token-
-            # stale by the next restart regardless, so re-persisting on
-            # every field flip bought nothing and cost a 4.4MB write
-            # per 32 saves. New/pruned/deleted rids are what a restart
-            # actually wants to remember.
+            # Persist-worthy dirt (adversarial review 2026-08-19, F3): NEW
+            # rids, and a file READ again because its row's token no longer
+            # matched while the run is not active. This store's own saves of a
+            # run it knows never count: an active run's row goes token-stale
+            # by the next restart regardless, so re-persisting on every field
+            # flip bought nothing and cost a 4.4MB write per 32 saves.
+            # Re-parses count (2026-12-12): with new rids only, a folder
+            # copied, restored or moved (new inodes, same ids) parsed every
+            # file again at EVERY open, forever (15,600 runs: 3.1 s instead
+            # of 1.1 s per start). Active rows re-read from another process's
+            # ticks stay free, for the F3 reason.
             prev = self._scan_memo.get(rid)
             if prev is None:
+                self._scan_dirty += 1
+            elif (
+                not own
+                and tuple(prev[0]) != tuple(token)
+                and not self._is_active_status(fields.get("status"))
+            ):
                 self._scan_dirty += 1
             self._scan_memo[rid] = (token, fields)
         consumer = fields.get("automation_consumer")
@@ -602,11 +616,30 @@ class JsonFileRunStore(RunStore):
         if dirty >= 32 or (dirty > 0 and elapsed >= 120.0):
             self._persist_scan_memo()
 
+    def _sidecar_stat(self) -> Optional[tuple[int, int, int]]:
+        try:
+            return self._stat_token(self._scan_sidecar_path.stat())
+        except OSError:
+            return None
+
     def _persist_scan_memo(self) -> None:
+        """Write the memo to the sidecar. Nothing is written when the memo did not change
+        since this store last wrote it and the sidecar is still that file (a caller forcing a
+        save right after a scan end saved: the gateway's warm, until its runtime pin has the
+        re-parse rule above); a sidecar removed or replaced since is written again."""
         with self._scan_memo_lock:
+            if (
+                self._scan_persisted is not None
+                and self._scan_persisted[0] == self._memo_version
+                and self._scan_persisted[1] == self._sidecar_stat()
+            ):
+                self._scan_dirty = 0
+                return
+            version = self._memo_version
             snapshot = {rid: [list(tok), fields] for rid, (tok, fields) in self._scan_memo.items()}
             self._scan_dirty = 0
             self._scan_last_persist = time.monotonic()
+            self._scan_persisted = None
         # uuid tmp (adversarial review 2026-08-19, F4): pid alone
         # collides for two stores over one dir in one process — an
         # interleaved write_text could publish a torn (= discarded)
@@ -622,7 +655,10 @@ class JsonFileRunStore(RunStore):
                 json.dumps({"version": _SCAN_SIDECAR_VERSION, "entries": snapshot}, separators=(",", ":"), default=str),
                 encoding="utf-8",
             )
+            written = self._stat_token(tmp.stat())  # a rename keeps inode, mtime and size
             replace_file(tmp, self._scan_sidecar_path)
+            with self._scan_memo_lock:
+                self._scan_persisted = (version, written)
         except Exception as e:  # noqa: BLE001 - a failed persist costs a
             # future cold scan, never correctness.
             logger.warning("#FALLBACK scan sidecar persist failed (%s)", e)

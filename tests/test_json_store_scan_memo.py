@@ -388,3 +388,134 @@ def test_deleted_runs_leave_the_sidecar(tmp_path: Path) -> None:
     cold = JsonFileRunStore(tmp_path)
     rows = cold.list_run_index(limit=200)
     assert victim.run_id not in {r["run_id"] for r in rows}
+
+
+# --- A copied, restored or moved store (2026-12-12, the gateway's startup measurements) ---
+# Only NEW run ids counted as dirt, so a store whose files all got new inodes (a data folder
+# copied, restored from a backup or moved to another disk: same ids) parsed every file again at
+# EVERY open and never saved the memo it had just rebuilt (15,600 runs: 3.1 s instead of 1.1 s
+# per start, forever). A file parsed again because its saved signature no longer matches is dirt
+# like a new id; a store's own saves of a run it already knows stay free (F3).
+
+import shutil
+
+import pytest
+
+
+@pytest.mark.parametrize("copy_function", [shutil.copy2, shutil.copy], ids=["mtimes-kept", "new-mtimes"])
+def test_a_copied_store_is_parsed_again_once_then_never(tmp_path: Path, monkeypatch, copy_function) -> None:
+    src = tmp_path / "src"
+    store = JsonFileRunStore(src)
+    done = [_mk_run(store, status=RunStatus.COMPLETED) for _ in range(40)]
+    running = _mk_run(store, status=RunStatus.RUNNING)
+    JsonFileRunStore(src).warm_session_index()  # the source folder's sidecar, valid in place
+    assert (src / ".runs_scan_cache.json").exists()
+
+    dst = tmp_path / "dst"
+    shutil.copytree(src, dst, copy_function=copy_function)  # new inodes: no sidecar row matches
+
+    first = JsonFileRunStore(dst)
+    loads = _count_loads(first, monkeypatch)
+    first.warm_session_index()
+    assert loads["n"] == 41, "the first open parses every copied file again"
+
+    second = JsonFileRunStore(dst)
+    loads = _count_loads(second, monkeypatch)
+    second.warm_session_index()
+    assert loads["n"] == 0, "the first open saved what it parsed: the second parses nothing"
+    # The memo answers listings; load() still reads the file.
+    assert [r.run_id for r in second.list_runs(status=RunStatus.RUNNING, limit=100)] == [running.run_id]
+    assert {r["run_id"] for r in second.list_run_index(limit=100)} == {r.run_id for r in done} | {running.run_id}
+    assert loads["n"] == 1, "only the RUNNING match is loaded (disk truth)"
+
+
+def test_own_saves_of_known_runs_are_not_dirt(tmp_path: Path) -> None:
+    store = JsonFileRunStore(tmp_path)
+    run = _mk_run(store, status=RunStatus.RUNNING)
+    for _ in range(40):
+        _mk_run(store)
+    store.list_run_index(limit=100)  # persists; dirt back to 0
+    assert store._scan_dirty == 0
+    for i in range(40):  # a run ticking: its own saves never re-save the sidecar
+        run.current_node = f"n{i}"
+        store.save(run)
+    assert store._scan_dirty == 0
+    finished = store.load(run.run_id)
+    finished.status = RunStatus.COMPLETED
+    store.save(finished)
+    for i in range(40):  # saves of a run that is no longer active: still this store's own, still free
+        finished.current_node = f"m{i}"
+        store.save(finished)
+    assert store._scan_dirty == 0
+
+
+def test_rereads_of_an_active_run_another_process_ticks_are_not_dirt(tmp_path: Path) -> None:
+    reader = JsonFileRunStore(tmp_path)
+    run = _mk_run(reader, status=RunStatus.RUNNING)
+    for _ in range(40):
+        _mk_run(reader)
+    reader.list_run_index(limit=100)  # persists; dirt back to 0
+    ticker = JsonFileRunStore(tmp_path)  # the process that ticks the run
+    for i in range(5):
+        ticked = ticker.load(run.run_id)
+        ticked.current_node = f"n{i}"
+        ticker.save(ticked)
+        assert [r.run_id for r in reader.list_runs(status=RunStatus.RUNNING, limit=10)] == [run.run_id]
+    assert reader._scan_dirty == 0, "an active row is stale at the next start anyway"
+    done = ticker.load(run.run_id)
+    done.status = RunStatus.COMPLETED
+    ticker.save(done)
+    assert reader.list_runs(status=RunStatus.RUNNING, limit=10) == []
+    reader.list_run_index(limit=100)
+    assert reader._scan_dirty == 1, "its finished row stays valid: worth saving"
+
+
+def test_saving_an_unchanged_memo_again_writes_nothing(tmp_path: Path) -> None:
+    """A caller that forces a save right after the store saved (the gateway's warm did, before
+    the store saved re-parsed files itself) does not write the same sidecar twice; a sidecar
+    removed or replaced behind the store's back is written again."""
+    src = tmp_path / "src"
+    store = JsonFileRunStore(src)
+    for _ in range(40):
+        _mk_run(store)
+    JsonFileRunStore(src).warm_session_index()
+    dst = tmp_path / "dst"
+    shutil.copytree(src, dst)
+
+    warm = JsonFileRunStore(dst)
+    warm.warm_session_index()  # parses all again and saves the memo
+    sidecar = dst / ".runs_scan_cache.json"
+    stamp = (sidecar.stat().st_mtime_ns, sidecar.stat().st_ino)
+    warm._persist_scan_memo()
+    assert (sidecar.stat().st_mtime_ns, sidecar.stat().st_ino) == stamp, "same memo: not written again"
+
+    sidecar.unlink()
+    warm._persist_scan_memo()
+    assert sidecar.exists(), "a removed sidecar is written again"
+    sidecar.write_text("{not json", encoding="utf-8")
+    warm._persist_scan_memo()
+    assert json.loads(sidecar.read_text(encoding="utf-8"))["entries"], "a replaced sidecar is written again"
+
+
+def test_a_memo_changed_after_the_last_write_is_written_again(tmp_path: Path) -> None:
+    store = JsonFileRunStore(tmp_path)
+    for _ in range(40):
+        _mk_run(store)
+    store.list_run_index(limit=100)  # writes the sidecar
+    sidecar = tmp_path / ".runs_scan_cache.json"
+    late = _mk_run(store)  # the memo changes; the sidecar file is still the one this store wrote
+    store._persist_scan_memo()
+    assert late.run_id in json.loads(sidecar.read_text(encoding="utf-8"))["entries"]
+
+
+def test_a_skipped_write_clears_the_dirt(tmp_path: Path) -> None:
+    store = JsonFileRunStore(tmp_path)
+    for _ in range(40):
+        _mk_run(store)
+    store.list_run_index(limit=100)
+    sidecar = tmp_path / ".runs_scan_cache.json"
+    stamp = sidecar.stat().st_mtime_ns
+    store._scan_dirty = 5  # nothing new in the memo: the next scan end must not try again
+    store._persist_scan_memo()
+    assert store._scan_dirty == 0
+    assert sidecar.stat().st_mtime_ns == stamp

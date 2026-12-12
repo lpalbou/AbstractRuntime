@@ -1167,7 +1167,7 @@ def outcome_is_recorded(last_outcome: Any) -> bool:
 def record_occurrence_excerpt(turn: Turn, child: Any, outcome: Optional[Dict[str, Any]]) -> None:
     """`occurrence_excerpt` = `{run_id, excerpt, context_used_tokens}` of the run that just completed
     (declared with the state's fields: `models.AutomationState`). Saved in the controller's state
-    AFTER the decision, outside any delta, so never in a ledger record (the answer stays the
+    AFTER the decision, outside any delta, so in no decision record (the answer stays the
     run's own). A crash before this save leaves the previous run's excerpt (another run id) or
     none: a reader then reads the run. Readers serve it only for that run id and only while the
     run exists; it stays in the state file until the next completion replaces it (nothing in

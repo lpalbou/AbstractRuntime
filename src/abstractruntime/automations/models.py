@@ -116,7 +116,7 @@ class AutomationState(TypedDict):
     # Absent until the first completion. {run_id, excerpt, context_used_tokens}: the first
     # `attention.EXCERPT_MAX` characters of that run's answer (`controller.record_occurrence_excerpt`).
     # The one field written OUTSIDE the decision protocol: saved after the completing decision,
-    # never part of a delta (so never in the ledger); keyed by run id, and served only while that
+    # never part of a delta (so in no decision record); keyed by run id, and served only while that
     # run exists. It stays in this state until the next completion replaces it.
     occurrence_excerpt: Optional[Dict[str, Any]]
 

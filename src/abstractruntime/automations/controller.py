@@ -27,7 +27,7 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from ..core.models import Effect, EffectType, RunState, RunStatus
 from ..core.run_origin import ORIGIN_KEY, origin_for
@@ -41,7 +41,7 @@ from ..triggers.cloudevents import ensure_cloudevent_attributes, to_cloudevent
 from ..triggers.manual import manual_event_id
 from ..triggers.protocol import format_timestamp, parse_timestamp
 from ..triggers.registry import get_trigger_adapter
-from .attention import normalize_occurrence_output, notify_payload, resolve_strict
+from .attention import EXCERPT_MAX, context_used_tokens, normalize_occurrence_output, notify_payload, resolve_strict
 from .ledger import (
     append_observation,
     commit_decision,
@@ -1108,10 +1108,9 @@ def complete_occurrence(turn: Turn, *, status: str, outcome: Optional[Dict[str, 
         "status": status,
         "attempts": int(pending["attempt"]),
         "finished_at": turn.now,
-        # What a list card shows of it besides (`service.latest_occurrence_card`); a state written
-        # by an older runtime lacks `fired_at`, and a reader then reads the ledger.
+        # The card's facts (`outcome_is_recorded`): bounded values only, never a body.
         "fired_at": (pending.get("envelope") or {}).get("fired_at"),
-        "notify": copy.deepcopy(notify),
+        "notify": card_notify(notify),
         "not_started": bool((outcome or {}).get("not_started")),
     }
     decided = turn.decide(
@@ -1141,14 +1140,38 @@ def complete_occurrence(turn: Turn, *, status: str, outcome: Optional[Dict[str, 
     return decided
 
 
-def record_occurrence_excerpt(turn: Turn, child: Any, outcome: Optional[Dict[str, Any]]) -> None:
-    """`occurrence_excerpt` = `{run_id, excerpt, context_used_tokens}` of the run that just completed:
-    what a list card shows of its answer, kept in the controller's state AFTER the decision (never
-    in a ledger record: the answer stays the run's own, gone when the run is deleted). A crash
-    before this save leaves the previous run's excerpt (another run id) or none: a reader then
-    reads the run."""
-    from .attention import EXCERPT_MAX, context_used_tokens
+# --- what a list card reads of `last_outcome` -------------------------------------------------
+# `complete_occurrence` writes `last_outcome` = {run_id, index, status, attempts, finished_at,
+# fired_at, notify, not_started} through the completing decision's delta. Every value is bounded:
+# `notify` is `card_notify(...)`, never a notification body (the notification itself is the
+# completed record's own `notify` / `attention` fields, the occurrence's answer is its run's).
 
+
+def card_notify(notify: Optional[Mapping[str, Any]]) -> Optional[Dict[str, str]]:
+    """What a list card carries of an occurrence's notification: `{title}` (at most `EXCERPT_MAX`
+    characters), None when the occurrence was quiet. Never the body: with `notify: true` the body
+    is the whole answer, which a card shows as its excerpt (`occurrence_excerpt`) and the
+    occurrence page and attention items serve in full."""
+    if not isinstance(notify, Mapping):
+        return None
+    return {"title": str(notify.get("title") or "")[:EXCERPT_MAX]}
+
+
+def outcome_is_recorded(last_outcome: Any) -> bool:
+    """Whether `last_outcome` carries a list card's facts, as `complete_occurrence` of this
+    runtime writes it: `fired_at` is the marker. A `last_outcome` written by AbstractRuntime
+    0.25.0 or earlier lacks it; a reader then reads the ledger, never a stale card."""
+    return isinstance(last_outcome, Mapping) and "fired_at" in last_outcome and isinstance(last_outcome.get("index"), int)
+
+
+def record_occurrence_excerpt(turn: Turn, child: Any, outcome: Optional[Dict[str, Any]]) -> None:
+    """`occurrence_excerpt` = `{run_id, excerpt, context_used_tokens}` of the run that just completed
+    (declared with the state's fields: `models.AutomationState`). Saved in the controller's state
+    AFTER the decision, outside any delta, so never in a ledger record (the answer stays the
+    run's own). A crash before this save leaves the previous run's excerpt (another run id) or
+    none: a reader then reads the run. Readers serve it only for that run id and only while the
+    run exists; it stays in the state file until the next completion replaces it (nothing in
+    the runtime deletes occurrence runs, so no other moment removes it)."""
     turn.state[OCCURRENCE_EXCERPT_KEY] = {
         "run_id": str(child.run_id),
         "excerpt": str((outcome or {}).get("answer") or "")[:EXCERPT_MAX],
@@ -1278,6 +1301,19 @@ def next_step(turn: Turn) -> None:
 _PHASE_STATUS = {"admitted": "admitted", "dispatched": "running", "backoff": "backoff"}
 
 
+def occurrence_in_flight(phase: str, attempt: int) -> Optional[Tuple[str, int]]:
+    """`(status, attempts)` a reader shows of an occurrence in flight, or None for an unknown phase.
+    `phase` is `pending_occurrence.phase` (set by the `automation.admitted`, `.dispatched` and
+    `.retry_scheduled` records) and `attempt` its `attempt`: the attempt dispatched, or during a
+    backoff the NEXT one (one past the attempt that failed). `attempts` is 1 when admitted, the
+    dispatched attempt while running, still the failed attempt during the backoff. The one rule
+    of the state's card (`service._card_from_state`) and the ledger's (`_fold_occurrence_record`)."""
+    status = _PHASE_STATUS.get(str(phase))
+    if status is None:
+        return None
+    return status, (1 if status == "admitted" else attempt - 1 if status == "backoff" else attempt)
+
+
 def current_occurrence(run: RunState) -> Optional[Dict[str, Any]]:
     """`{index, run_id, attempt, status: admitted|running|backoff}` of the occurrence in flight, or None."""
     pending = (((run.vars or {}).get("_runtime") or {}).get("automation") or {}).get("pending_occurrence")
@@ -1342,8 +1378,13 @@ __all__ = [
     "Turn",
     "admit",
     "build_prepared",
+    "card_notify",
     "complete_occurrence",
     "dispatch",
+    "occurrence_in_flight",
+    "outcome_is_recorded",
+    "record_occurrence_excerpt",
+    "OCCURRENCE_EXCERPT_KEY",
     "next_step",
     "prepare_context",
     "read_definition",

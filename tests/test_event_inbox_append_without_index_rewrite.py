@@ -13,7 +13,10 @@ completes it from the event files past its `next_seq` (the existing crash repair
 3. a reader that knows only the previous release's algorithm (parse `index.json`, then repair from
    the event files) reads the same state;
 4. a prune never loses a receipt that was not yet in `index.json`;
-5. an append parses and rewrites `index.json` at most once per INDEX_FLUSH_EVERY appends.
+5. an append parses and rewrites `index.json` at most once per INDEX_FLUSH_EVERY appends;
+6. `index.json` never lags more than a flush at a load, however short-lived the appending
+   processes (the receipts a load repairs count as unsaved);
+7. an object whose `index.json` changed under it (another object pruned) re-reads it.
 """
 
 from __future__ import annotations
@@ -98,3 +101,53 @@ def test_an_append_rewrites_the_index_once_per_flush(tmp_path: Path, monkeypatch
     events = sum(1 for w in writes if w.endswith(".json") and w != "index.json")
     assert events == 130
     assert writes.count("index.json") == 130 // JsonFileEventInbox.INDEX_FLUSH_EVERY  # was 130
+
+
+def _index_next_seq(base: Path) -> int:
+    try:
+        return int(json.loads((base / "index.json").read_text(encoding="utf-8"))["next_seq"])
+    except FileNotFoundError:
+        return 1
+
+
+def test_short_lived_processes_never_leave_the_index_more_than_a_flush_behind(tmp_path: Path) -> None:
+    """Twelve processes of 30 appends each (fewer than a flush apiece): each one's load reads the
+    receipts the others left past `index.json` and counts them, so `index.json` is rewritten as
+    soon as a flush's worth is past it (was: never, 360 events and no index)."""
+    base = tmp_path / "ib"
+    every = JsonFileEventInbox.INDEX_FLUSH_EVERY
+    for p in range(12):
+        ib = JsonFileEventInbox(base)  # a new process
+        for i in range(30):
+            ib.append(stream="s", event_id=f"p{p}-{i}", payload={})
+        assert ib.head_seq() == 30 * (p + 1)
+        assert 30 * (p + 1) + 1 - _index_next_seq(base) <= every + 30  # at most a flush, plus this process's own
+    fresh = JsonFileEventInbox(base)
+    assert fresh.head_seq() == 360 and 361 - _index_next_seq(base) < every
+
+
+def test_a_load_that_repairs_a_flush_or_more_saves_the_index(tmp_path: Path) -> None:
+    base = tmp_path / "ib"
+    a = JsonFileEventInbox(base)
+    for i in range(200):
+        a.append(stream="s", event_id=f"r{i}", payload={})
+    (base / "index.json").unlink()  # an index lost, or never written
+    reader = JsonFileEventInbox(base)
+    assert reader.head_seq() == 200
+    assert _index_next_seq(base) == 201  # the repair was saved: the next start reads no event file
+
+
+def test_an_object_appending_after_another_pruned_never_reuses_a_sequence(tmp_path: Path) -> None:
+    """`a` keeps its parsed index while `index.json` is the file it parsed. `b` appends past it and
+    prunes (saving `index.json`, deleting every event file but the newest): `a` must re-read
+    `index.json`, since the files that would have told it about `b`'s appends are gone."""
+    base = tmp_path / "ib"
+    a, b = JsonFileEventInbox(base), JsonFileEventInbox(base)
+    for i in range(3):
+        assert a.append(stream="s", event_id=f"a{i}", payload={}).seq == i + 1
+    for i in range(5):
+        assert b.append(stream="s", event_id=f"b{i}", payload={}).seq == i + 4
+    b.prune(retention={"keep_events": 1})
+    assert not (base / "events" / f"{4:012d}.json").exists()
+    assert a.append(stream="s", event_id="b1", payload={}).duplicate is True  # pruned, still received
+    assert a.append(stream="s", event_id="a-next", payload={}).seq == 9

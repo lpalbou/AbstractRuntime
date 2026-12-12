@@ -78,7 +78,7 @@ def _automation_card_invariant(request: pytest.FixtureRequest, monkeypatch: pyte
     def checked(run, *a, **kw):
         out = real(run, *a, **kw)
         card = S._card_from_state(run)
-        if card is not ...:
+        if card is not S.CARD_NOT_IN_STATE:
             rt = types.SimpleNamespace(run_store=kw["run_store"], ledger_store=kw["ledger_store"], artifact_store=None, workflow_registry=None)
             want = S.occurrence_card(S.latest_occurrence(rt, str(run.run_id), user_turn=False))
             assert card == want, f"after {kw.get('name')}: the state's card {card} differs from the ledger's {want}"

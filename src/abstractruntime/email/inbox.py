@@ -12,9 +12,13 @@ BEFORE any automation sees them, so a busy or restarting controller never misses
 - consumers keep their OWN cursor (the highest `seq` they consumed) in their own durable state
   (an automation keeps it in `_runtime.automation.source_state`).
 
-Two stores: `InMemoryEventInbox` (tests, ephemeral hosts) and `JsonFileEventInbox(base_dir)`
-(one JSON file per event, an index written atomically after the event file; a crash between
-the two is repaired on the next open by re-indexing the event files past the index).
+Two stores: `InMemoryEventInbox` (tests, ephemeral hosts) and `JsonFileEventInbox(base_dir)`:
+one JSON file per event, written and fsynced before the append returns (the durable record), and
+a receipt index `index.json` (`next_seq`, every event id, the dedupe keys) rewritten atomically
+every `INDEX_FLUSH_EVERY` (64) receipts past it and before a prune. A load completes the index
+from the event files past its `next_seq` (another process's appends, or a crash's). Readers never
+read `index.json` directly: they ask the inbox (`head_seq`, `event_ids`, `has_dedupe_key`), which
+includes the receipts not yet written to it.
 
 Retention (`EventInboxRetention`, typed; default: keep 90 days AND at most 10,000 events):
 `prune(retention=..., protect_after_seq=...)` removes the stored events (their payloads, the
@@ -269,7 +273,8 @@ class JsonFileEventInbox:
         self._idx_cache: Optional[tuple] = None
         self._unsaved = 0
 
-    #: Appends between two rewrites of `index.json` (2026-12-12: rewriting the whole receipt
+    #: The most receipts `index.json` lags behind the event files at a load: it is rewritten when
+    #: this many are past it, whoever appended them (2026-12-12: rewriting the whole receipt
     #: index, 1.4 MB with an fsync, on every append cost 23 ms under the inbox lock).
     INDEX_FLUSH_EVERY = 64
 
@@ -333,8 +338,9 @@ class JsonFileEventInbox:
         idx.setdefault("next_seq", 1)
         idx.setdefault("event_ids", {})
         idx.setdefault("dedupe", {})
-        # Repair: event files written after the last index save (a crash in between).
-        repaired = False
+        # Repair: event files past `index.json` (this object's own unsaved appends are already in
+        # a cached index; another object's or process's, or a crash's, are read here).
+        repaired = 0
         while True:
             path = self._event_path(idx["next_seq"])
             if not path.is_file():
@@ -347,9 +353,12 @@ class JsonFileEventInbox:
             if rec.get("dedupe_key"):
                 idx["dedupe"].setdefault(rec["stream"], {})[rec["dedupe_key"]] = rec["seq"]
             idx["next_seq"] = int(rec["seq"]) + 1
-            repaired = True
+            repaired += 1
         if repaired:
-            self._unsaved += 1
+            # Each file read is a receipt not in `index.json`: `_unsaved` counts the receipts past
+            # it, whoever appended them, so `index.json` never lags more than INDEX_FLUSH_EVERY at
+            # a load, however short-lived the processes that append.
+            self._unsaved += repaired
             if self._unsaved >= self.INDEX_FLUSH_EVERY:
                 self._save_index(idx)
         return idx

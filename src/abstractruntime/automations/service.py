@@ -34,7 +34,7 @@ from ..storage.artifacts import is_artifact_ref
 from .attention import normalize_occurrence_output, resolve_strict
 from .bundle import controller_workflow_spec
 from .consumers import invalidate_active_consumers
-from .controller import AUTOMATION_GRANT_SOURCE, apply_context_mode
+from .controller import AUTOMATION_GRANT_SOURCE, apply_context_mode, card_notify, occurrence_in_flight, outcome_is_recorded
 from .ledger import (
     append_observation,
     automation_records,
@@ -245,17 +245,18 @@ def _fold_occurrence_record(rows: Dict[int, Dict[str, Any]], rec: Mapping[str, A
     index = int(p["index"])
     if rec["name"] == "automation.admitted":
         envelope = p.get("trigger_envelope") or {}
+        status, attempts = occurrence_in_flight("admitted", 1)
         rows[index] = {
             "index": index,
             "run_id": p["run_id"],
             "run_ids": [],
-            "attempts": 1,
+            "attempts": attempts,
             "revision": p.get("revision"),
             "event_id": p.get("event_id"),
             "fired_at": envelope.get("fired_at"),
             "trigger": {"source_id": envelope.get("source_id"), "source_version": envelope.get("source_version")},
             "_prompt": ((p.get("prepared") or {}).get("input_data") or {}).get("prompt"),
-            "status": "admitted",
+            "status": status,
             "finished_at": None,
             "notify": None,
             "attention": None,
@@ -269,11 +270,13 @@ def _fold_occurrence_record(rows: Dict[int, Dict[str, Any]], rec: Mapping[str, A
         return
     row["_last_at"] = p.get("at") or row.get("_last_at")
     if rec["name"] == "automation.dispatched":
-        row.update(run_id=p["run_id"], attempts=int(p["attempt"]), status="running")
+        status, attempts = occurrence_in_flight("dispatched", int(p["attempt"]))
+        row.update(run_id=p["run_id"], attempts=attempts, status=status)
         if p["run_id"] not in row["run_ids"]:
             row["run_ids"].append(p["run_id"])
     elif rec["name"] == "automation.retry_scheduled":
-        row["status"] = "backoff"
+        # The state's `attempt` during a backoff is the next one (`occurrence_in_flight`).
+        row["status"], row["attempts"] = occurrence_in_flight("backoff", int(row["attempts"]) + 1)
     else:
         row.update(
             status=p["status"],
@@ -400,40 +403,51 @@ def latest_occurrence(runtime: Any, automation_id: str, *, user_turn: bool = Tru
     return _finish_occurrence_row(runtime, row, controller)
 
 
-_CARD_FIELDS = ("run_id", "index", "status", "attempts", "fired_at", "finished_at", "notify")
+_CARD_FIELDS = ("run_id", "index", "status", "attempts", "fired_at", "finished_at")
 
 
 def occurrence_card(row: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
     """What a list card shows of an occurrence row (`latest_occurrence`'s): {run_id, index, status,
-    attempts, fired_at, finished_at, notify, not_started}."""
+    attempts, fired_at, finished_at, notify, not_started}, `notify` as `card_notify` bounds it
+    (`{title}` or None, never the body)."""
     if row is None:
         return None
-    return {**{k: copy.deepcopy(row.get(k)) for k in _CARD_FIELDS}, "not_started": bool(row.get("not_started"))}
+    return {**{k: copy.deepcopy(row.get(k)) for k in _CARD_FIELDS}, "notify": card_notify(row.get("notify")),
+            "not_started": bool(row.get("not_started"))}
 
 
-_PHASE_STATUS = {"admitted": "admitted", "dispatched": "running", "backoff": "backoff"}
+class _NotInState:
+    """The type of `CARD_NOT_IN_STATE`."""
+
+    def __repr__(self) -> str:
+        return "CARD_NOT_IN_STATE"
+
+
+#: `_card_from_state`'s answer when the controller's state cannot say the newest occurrence's card
+#: exactly (a decision in flight, a stopped controller with an occurrence pending, a `last_outcome`
+#: by an older runtime): the caller reads the ledger. (None means "no occurrence yet".)
+CARD_NOT_IN_STATE = _NotInState()
 
 
 def _card_from_state(controller: RunState) -> Any:
     """The newest occurrence's card from the controller's own records (`pending_occurrence` while
-    one is in flight, else `last_outcome`), or `...` when they cannot say it exactly: a decision in
-    flight (`intent`), a stopped controller with an occurrence pending (its stranded run is derived
-    from the ledger), or a `last_outcome` written before it carried the card's facts."""
+    one is in flight, else `last_outcome`), None when there is none yet, or `CARD_NOT_IN_STATE`
+    when they cannot say it exactly: a decision in flight (`intent`: its record may be in the
+    ledger, its state not saved), a stopped controller with an occurrence pending (its stranded
+    run is derived from the ledger), or a `last_outcome` that is not `outcome_is_recorded`."""
     state = state_of(controller)
     if state.get("intent"):
-        return ...
+        return CARD_NOT_IN_STATE
     pending = state.get("pending_occurrence")
     if isinstance(pending, dict):
-        status = _PHASE_STATUS.get(str(pending.get("phase")))
-        if status is None or controller.status in (RunStatus.FAILED, RunStatus.CANCELLED):
-            return ...
-        attempt = int(pending.get("attempt") or 1)
+        progress = occurrence_in_flight(str(pending.get("phase")), int(pending.get("attempt") or 1))
+        if progress is None or controller.status in (RunStatus.FAILED, RunStatus.CANCELLED):
+            return CARD_NOT_IN_STATE
         return {
             "run_id": pending.get("run_id"),
             "index": int(pending["index"]),
-            "status": status,
-            # As the records fold: 1 when admitted, the dispatched attempt, unchanged by a retry's backoff.
-            "attempts": 1 if status == "admitted" else (attempt - 1 if status == "backoff" else attempt),
+            "status": progress[0],
+            "attempts": progress[1],
             "fired_at": (pending.get("envelope") or {}).get("fired_at"),
             "finished_at": None,
             "notify": None,
@@ -442,9 +456,10 @@ def _card_from_state(controller: RunState) -> Any:
     last = state.get("last_outcome")
     if last is None:
         return None
-    if not isinstance(last, dict) or "fired_at" not in last or not isinstance(last.get("index"), int):
-        return ...
-    return {**{k: copy.deepcopy(last.get(k)) for k in _CARD_FIELDS}, "not_started": bool(last.get("not_started"))}
+    if not outcome_is_recorded(last):
+        return CARD_NOT_IN_STATE
+    return {**{k: copy.deepcopy(last.get(k)) for k in _CARD_FIELDS}, "notify": card_notify(last.get("notify")),
+            "not_started": bool(last.get("not_started"))}
 
 
 def latest_occurrence_card(runtime: Any, controller: RunState) -> Optional[Dict[str, Any]]:
@@ -453,7 +468,7 @@ def latest_occurrence_card(runtime: Any, controller: RunState) -> Optional[Dict[
     A decision by an older runtime rewrites `last_outcome` without the card's facts: read as "not
     recorded", never as a stale card."""
     card = _card_from_state(controller)
-    if card is not ...:
+    if card is not CARD_NOT_IN_STATE:
         return card
     return occurrence_card(latest_occurrence(runtime, str(controller.run_id), user_turn=False))
 

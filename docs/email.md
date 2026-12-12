@@ -174,6 +174,15 @@ if email_trigger_consumers(runtime):          # at least one email automation
   retryable}`, and the next poll waits 60 seconds, doubling up to 15 minutes (`poll(..., force=True)` polls at once).
   No automation is paused.
 
+Storage (`JsonFileEventInbox`): each event is one JSON file, written and fsynced before `append` returns; that file is
+the durable record. The receipt index (`index.json`: `next_seq`, every event id ever received, the dedupe keys) is
+rewritten when `INDEX_FLUSH_EVERY` (64) receipts are past it, whoever appended them, and before a prune; a load
+completes it from the event files past its `next_seq` (another process's appends, a crash's). Readers never read
+`index.json` directly: `head_seq()`, `event_ids()` and `has_dedupe_key()` include the receipts not yet written to it.
+Two processes may append to one inbox (the file lock serializes them). A reader that watches `index.json` for
+changes (AbstractGateway 0.29.0's event stream did) misses up to 63 appends until the next rewrite: update every
+process of an inbox together.
+
 Retention: the inbox keeps received events for 90 days and at most 10,000 events by default. Call
 `prune_email_inbox(runtime, retention={"keep_days": 30, "keep_events": 2000})` (or `EventInboxRetention(...)`) from
 the watcher to apply it. Events an active email automation has not read yet are never removed, and a removed message

@@ -3184,6 +3184,10 @@ fall due are coalesced into one admission after it completes.</p>
 <td>the newest occurrence, the same row as <code>list_occurrences(limit=1)["items"][0]</code>, or <code>None</code>; reads the controller ledger from its end and stops at the newest admission, so its cost does not grow with the history; <code>user_turn=False</code> skips resolving the prompt</td>
 </tr>
 <tr>
+<td><code>latest_occurrence_card(runtime, controller_run)</code></td>
+<td>the newest occurrence as a list card shows it, <code>{run_id, index, status, attempts, fired_at, finished_at, notify, not_started}</code> (<code>notify</code> is <code>{title}</code> or <code>None</code>, never the body), from the controller's own state (<code>pending_occurrence</code> while one is in flight, else <code>last_outcome</code>) with no ledger read; the ledger's end (<code>latest_occurrence</code>) only when the state cannot say it exactly: a decision in flight, a stopped controller with an occurrence pending, or a <code>last_outcome</code> written by AbstractRuntime 0.25.0 or earlier (until that automation's next occurrence)</td>
+</tr>
+<tr>
 <td><code>automation_queries.list_automations(..., index_rows=rows)</code></td>
 <td>the same page, built from controller index rows the caller already holds (<code>list_run_index(role="controller")</code>), for a host that caches them</td>
 </tr>
@@ -3194,6 +3198,53 @@ fall due are coalesced into one admission after it completes.</p>
 <tr>
 <td><code>adopt_legacy_schedule_projection(run)</code></td>
 <td>a read-only summary of a legacy <code>scheduled:*</code> gateway root, marked <code>legacy: true</code> with capabilities <code>pause</code>, <code>resume</code> and <code>cancel</code>; legacy roots are never migrated</td>
+</tr>
+</tbody>
+</table>
+<p>What a list card reads of the controller's state, and its rules (<code>models.AutomationState</code>):</p>
+<ul>
+<li><code>last_outcome</code> = <code>{run_id, index, status, attempts, finished_at, fired_at, notify, not_started}</code>, written by the
+  completing decision (in its delta, so the ledger replays it). Bounded values only: <code>notify</code> is <code>{title}</code> (at most
+  <code>NOTIFY_TITLE_MAX</code>, 280 characters) or <code>None</code>, never the notification's body.</li>
+<li><code>occurrence_excerpt</code> = <code>{run_id, excerpt, context_used_tokens}</code>: the first <code>EXCERPT_MAX</code> (280) characters of the
+  answer of the run that completed last. The one field written outside the decision protocol: saved after the
+  completing decision, never in a delta or any decision record. A reader serves it only for that run id and only
+  while the run exists (<code>RunStore.has_run</code>); otherwise it reads the run.</li>
+</ul>
+<p>Where an occurrence's answer is stored:</p>
+<table>
+<thead>
+<tr>
+<th>Where</th>
+<th>What</th>
+<th>Removed when</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>the occurrence run's file</td>
+<td>the whole answer (its output)</td>
+<td>the run is deleted</td>
+</tr>
+<tr>
+<td>the occurrence run's own ledger</td>
+<td>the whole answer</td>
+<td>not by a store-level delete of the run</td>
+</tr>
+<tr>
+<td>the controller's ledger, the <code>resume</code> record of its <code>dispatch</code> node</td>
+<td>the whole answer, for every occurrence (the subworkflow result; as in 0.25.0)</td>
+<td>never (append-only)</td>
+</tr>
+<tr>
+<td>the controller's ledger, the <code>automation.completed</code> record</td>
+<td>the whole answer, only with <code>notify: true</code> (the notification's body, in <code>notify</code> and <code>attention</code>; as in 0.25.0)</td>
+<td>never (append-only)</td>
+</tr>
+<tr>
+<td>the controller's state, <code>occurrence_excerpt</code> (new in this release)</td>
+<td>the first 280 characters of the newest completion</td>
+<td>replaced at the next completion; not served once its run is gone</td>
 </tr>
 </tbody>
 </table>

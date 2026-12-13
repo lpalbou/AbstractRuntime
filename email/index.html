@@ -1585,6 +1585,14 @@ the runtime sets and a client cannot write (<code>automation_marker_for(vars, ru
   retryable}</code>, and the next poll waits 60 seconds, doubling up to 15 minutes (<code>poll(..., force=True)</code> polls at once).
   No automation is paused.</li>
 </ul>
+<p>Storage (<code>JsonFileEventInbox</code>): each event is one JSON file, written and fsynced before <code>append</code> returns; that file is
+the durable record. The receipt index (<code>index.json</code>: <code>next_seq</code>, every event id ever received, the dedupe keys) is
+rewritten when <code>INDEX_FLUSH_EVERY</code> (64) receipts are past it, whoever appended them, and before a prune; a load
+completes it from the event files past its <code>next_seq</code> (another process's appends, a crash's). Readers never read
+<code>index.json</code> directly: <code>head_seq()</code>, <code>event_ids()</code> and <code>has_dedupe_key()</code> include the receipts not yet written to it.
+Two processes may append to one inbox (the file lock serializes them). A reader that watches <code>index.json</code> for
+changes (AbstractGateway 0.29.0's event stream did) misses up to 63 appends until the next rewrite: update every
+process of an inbox together.</p>
 <p>Retention: the inbox keeps received events for 90 days and at most 10,000 events by default. Call
 <code>prune_email_inbox(runtime, retention={"keep_days": 30, "keep_events": 2000})</code> (or <code>EventInboxRetention(...)</code>) from
 the watcher to apply it. Events an active email automation has not read yet are never removed, and a removed message

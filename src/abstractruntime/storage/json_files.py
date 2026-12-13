@@ -1911,6 +1911,13 @@ class JsonFileRunStore(RunStore):
         verify_run_identity(existing, run)
         return existing, False
 
+    def has_run(self, run_id: str) -> bool:
+        """Its file exists (one stat; `load()` would parse it)."""
+        try:
+            return self._path(str(run_id)).is_file()
+        except (OSError, ValueError):
+            return False
+
     def load(self, run_id: str) -> Optional[RunState]:
         p = self._path(run_id)
         if not p.exists():

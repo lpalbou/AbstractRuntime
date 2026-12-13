@@ -69,6 +69,27 @@ def _resolve_ref_once(value: Any, *, artifact_store: Any) -> Any:
     return artifact.as_text() if content_type.startswith("text/") else artifact.as_json()
 
 
+#: The characters of an occurrence's answer a list card shows (`GET /automations` `excerpt`).
+EXCERPT_MAX = 280
+
+#: The characters of a notification's title a list card carries (`last_outcome.notify.title`,
+#: `controller.card_notify`); the notification's own record keeps it whole.
+NOTIFY_TITLE_MAX = 280
+
+
+def context_used_tokens(run: Any) -> Optional[int]:
+    """The token size of the session history the occurrence was handed, as its own run recorded it
+    (`vars._runtime.session_history.replayed_tokens`, the history-window receipt the controller froze
+    with its inputs); None when unrecorded (independent context, an older run)."""
+    vars_ = getattr(run, "vars", None)
+    runtime_ns = vars_.get("_runtime") if isinstance(vars_, dict) else None
+    note = runtime_ns.get("session_history") if isinstance(runtime_ns, dict) else None
+    n = note.get("replayed_tokens") if isinstance(note, dict) else None
+    if isinstance(n, bool) or not isinstance(n, int) or n < 0:
+        return None
+    return n
+
+
 def normalize_occurrence_output(child: RunState, *, artifact_store: Any = None, lazy: bool = False) -> Dict[str, Any]:
     """`{answer, success, notify, error}` from an occurrence root's terminal state.
 
@@ -410,6 +431,9 @@ def list_attention(
 
 
 __all__ = [
+    "EXCERPT_MAX",
+    "NOTIFY_TITLE_MAX",
+    "context_used_tokens",
     "ANSWER_PAYLOADS",
     "ATTENTION_CURSOR_PREFIX",
     "WAIT_KINDS",

@@ -27,7 +27,7 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from ..core.models import Effect, EffectType, RunState, RunStatus
 from ..core.run_origin import ORIGIN_KEY, origin_for
@@ -41,7 +41,7 @@ from ..triggers.cloudevents import ensure_cloudevent_attributes, to_cloudevent
 from ..triggers.manual import manual_event_id
 from ..triggers.protocol import format_timestamp, parse_timestamp
 from ..triggers.registry import get_trigger_adapter
-from .attention import normalize_occurrence_output, notify_payload, resolve_strict
+from .attention import EXCERPT_MAX, NOTIFY_TITLE_MAX, context_used_tokens, normalize_occurrence_output, notify_payload, resolve_strict
 from .ledger import (
     append_observation,
     commit_decision,
@@ -1063,7 +1063,8 @@ def dispatch(turn: Turn) -> Optional[Effect]:
 
 
 def complete_occurrence(turn: Turn, *, status: str, outcome: Optional[Dict[str, Any]], node_id: str,
-                        quiet: bool = False, extra_state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                        quiet: bool = False, extra_state: Optional[Dict[str, Any]] = None,
+                        child: Any = None) -> Dict[str, Any]:
     """The single `automation.completed` decision (and attention allocation) of an occurrence.
 
     A failed one records its reason as `error`. `quiet`: no attention item (nobody is notified
@@ -1107,8 +1108,12 @@ def complete_occurrence(turn: Turn, *, status: str, outcome: Optional[Dict[str, 
         "status": status,
         "attempts": int(pending["attempt"]),
         "finished_at": turn.now,
+        # The card's facts (`outcome_is_recorded`): bounded values only, never a body.
+        "fired_at": (pending.get("envelope") or {}).get("fired_at"),
+        "notify": card_notify(notify),
+        "not_started": bool((outcome or {}).get("not_started")),
     }
-    return turn.decide(
+    decided = turn.decide(
         "automation.completed",
         int(pending["index"]),
         fields={
@@ -1130,6 +1135,54 @@ def complete_occurrence(turn: Turn, *, status: str, outcome: Optional[Dict[str, 
                **({"exhausted": True} if definition.get("one_shot") else {}), **(extra_state or {})},
         node_id=node_id,
     )
+    if child is not None:
+        record_occurrence_excerpt(turn, child, outcome)
+    return decided
+
+
+# --- what a list card reads of `last_outcome` -------------------------------------------------
+# `complete_occurrence` writes `last_outcome` = {run_id, index, status, attempts, finished_at,
+# fired_at, notify, not_started} through the completing decision's delta. Every value is bounded:
+# `notify` is `card_notify(...)`, never a notification body (the notification itself, whole, is
+# the completed record's own `notify` / `attention` fields; where the answer is stored is the
+# table in docs/automations.md, "What a list card reads").
+
+
+def card_notify(notify: Optional[Mapping[str, Any]]) -> Optional[Dict[str, str]]:
+    """What a list card carries of an occurrence's notification: `{title}` (at most
+    `NOTIFY_TITLE_MAX` characters), None when the occurrence was quiet. Never the body: with `notify: true` the body
+    is the whole answer, which a card shows as its excerpt (`occurrence_excerpt`) and the
+    occurrence page and attention items serve in full."""
+    if not isinstance(notify, Mapping):
+        return None
+    return {"title": str(notify.get("title") or "")[:NOTIFY_TITLE_MAX]}
+
+
+def outcome_is_recorded(last_outcome: Any) -> bool:
+    """Whether `last_outcome` carries a list card's facts, as `complete_occurrence` of this
+    runtime writes it: `fired_at` is the marker. A `last_outcome` written by AbstractRuntime
+    0.25.0 or earlier lacks it; a reader then reads the ledger, never a stale card."""
+    return isinstance(last_outcome, Mapping) and "fired_at" in last_outcome and isinstance(last_outcome.get("index"), int)
+
+
+def record_occurrence_excerpt(turn: Turn, child: Any, outcome: Optional[Dict[str, Any]]) -> None:
+    """`occurrence_excerpt` = `{run_id, excerpt, context_used_tokens}` of the run that just completed
+    (declared with the state's fields: `models.AutomationState`). Saved in the controller's state
+    AFTER the decision, outside any delta, so in no decision record (this release adds no copy
+    of the answer to the ledger; docs/automations.md lists where the answer is stored). A crash before this save leaves the previous run's excerpt (another run id) or
+    none: a reader then reads the run. Readers serve it only for that run id and only while the
+    run exists; it stays in the state file until the next completion replaces it (nothing in
+    the runtime deletes occurrence runs, so no other moment removes it)."""
+    turn.state[OCCURRENCE_EXCERPT_KEY] = {
+        "run_id": str(child.run_id),
+        "excerpt": str((outcome or {}).get("answer") or "")[:EXCERPT_MAX],
+        "context_used_tokens": context_used_tokens(child),
+    }
+    turn.run_store.save(turn.run)
+
+
+#: Controller state key of `record_occurrence_excerpt` (one writer: the completing controller).
+OCCURRENCE_EXCERPT_KEY = "occurrence_excerpt"
 
 
 def workflow_not_installed_reason(workflow_id: Any) -> str:
@@ -1168,6 +1221,7 @@ def record_outcome(turn: Turn) -> str:
         return "next"
     if pending is None or pending.get("phase") != "dispatched":
         return "next"  # already recorded (a replayed step)
+    completed_child: Any = None  # the occurrence's run, when it was read terminal
     delivered = turn.run.vars.get("_temp", {}).get("automation_dispatch") if isinstance(turn.run.vars.get("_temp"), dict) else None
     absorbed = delivered.get("absorbed_failure") if isinstance(delivered, dict) else None
     details = delivered.get("details") if isinstance(delivered, dict) and isinstance(delivered.get("details"), dict) else {}
@@ -1202,12 +1256,13 @@ def record_outcome(turn: Turn) -> str:
             if child.status not in TERMINAL:
                 return "dispatch"
             outcome = normalize_occurrence_output(child, artifact_store=turn.artifact_store)
+            completed_child = child
             if outcome["success"]:
-                complete_occurrence(turn, status="completed", outcome=outcome, node_id="record_outcome")
+                complete_occurrence(turn, status="completed", outcome=outcome, node_id="record_outcome", child=child)
                 return "next"
             cancelled = child.status == RunStatus.CANCELLED or bool(pending.get("stop_requested"))
     if cancelled:
-        complete_occurrence(turn, status="cancelled", outcome=outcome, node_id="record_outcome")
+        complete_occurrence(turn, status="cancelled", outcome=outcome, node_id="record_outcome", child=completed_child)
         return "next"
     retry = pending.get("retry") or {"max_attempts": 1}
     attempt = int(pending["attempt"])
@@ -1231,7 +1286,7 @@ def record_outcome(turn: Turn) -> str:
             node_id="record_outcome",
         )
         return "next"
-    complete_occurrence(turn, status="failed", outcome=outcome, node_id="record_outcome")
+    complete_occurrence(turn, status="failed", outcome=outcome, node_id="record_outcome", child=completed_child)
     return "next"
 
 
@@ -1245,6 +1300,21 @@ def next_step(turn: Turn) -> None:
 # --- projection for readers ------------------------------------------------------------
 
 _PHASE_STATUS = {"admitted": "admitted", "dispatched": "running", "backoff": "backoff"}
+
+
+def occurrence_in_flight(phase: str, attempt: int) -> Optional[Tuple[str, int]]:
+    """`(status, attempts)` a reader shows of an occurrence in flight, or None for an unknown phase.
+    `phase` is `pending_occurrence.phase` (set by the `automation.admitted`, `.dispatched` and
+    `.retry_scheduled` records) and `attempt` its `attempt`: the attempt dispatched, or during a
+    backoff the NEXT one (one past the attempt that failed). `attempts` is 1 when admitted, the
+    dispatched attempt while running, still the failed attempt during the backoff. The state's
+    card (`service._card_from_state`) reads it; the ledger's fold (`_fold_occurrence_record`) uses
+    it for the admitted and dispatched records and keeps the failed attempt on a retry's record, so
+    the two cross-check (the conftest card invariant, `test_attempts_during_a_backoff`)."""
+    status = _PHASE_STATUS.get(str(phase))
+    if status is None:
+        return None
+    return status, (1 if status == "admitted" else attempt - 1 if status == "backoff" else attempt)
 
 
 def current_occurrence(run: RunState) -> Optional[Dict[str, Any]]:
@@ -1311,8 +1381,13 @@ __all__ = [
     "Turn",
     "admit",
     "build_prepared",
+    "card_notify",
     "complete_occurrence",
     "dispatch",
+    "occurrence_in_flight",
+    "outcome_is_recorded",
+    "record_occurrence_excerpt",
+    "OCCURRENCE_EXCERPT_KEY",
     "next_step",
     "prepare_context",
     "read_definition",

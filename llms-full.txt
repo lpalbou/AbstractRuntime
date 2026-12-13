@@ -54,13 +54,13 @@ See llms.txt for the linked index.
 
 # AbstractRuntime
 
-**Release 0.25.0:** run listings skip what they do not return (`list_run_index(exclude_session_kind=, row_filter=)`: a conversation list on a store of 35,655 run files, most of them automation occurrences, takes 11 ms instead of 0.3 to 0.4 s), and a restarted JSON-file run store reads its folder once instead of three times. Release 0.24.2: a caller that waits for another thread's index build no longer waits 300 s when that build ends without an index (a host that warms the run store beside its first listings met it at start). Release 0.24.1: a run folder that was copied, restored from a backup or moved is parsed again once, not at every start (the run store now saves what it read again; 26,000 runs: 4.2 s at every start before, 1.3 s from the second start on). Release 0.24.0: music backends and models are what AbstractCore's registry and the plugins declare, end to end: the music listings give one row per model for the listed task with `usable`, `downloaded` and its download plan (size included), and the plain names list only what can run now; `resolve_capability_selection` answers what a provider / model (or a saved route) selects, with no probe; the VisualFlow `generate_music` node sends every field typed, and a value or key it cannot use fails the run with a typed refusal naming it; an unload says why it did not unload (`in_use` ...); a stored song's tags name the backend and model that ran. Requires AbstractCore 2.43.0. See [CHANGELOG.md](CHANGELOG.md).
+**Release 0.26.0:** an automation's list card is read from the controller's own state (`pending_occurrence`, `last_outcome`), with no ledger read; the event inbox no longer rewrites its index on every event (an append takes under 1 ms instead of 23 ms on a 22,000-event stream); the answer of an occurrence is never copied into a decision record. Release 0.25.0: run listings skip what they do not return (`list_run_index(exclude_session_kind=, row_filter=)`: a conversation list on a store of 35,655 run files, most of them automation occurrences, takes 11 ms instead of 0.3 to 0.4 s), and a restarted JSON-file run store reads its folder once instead of three times. Release 0.24.2: a caller that waits for another thread's index build no longer waits 300 s when that build ends without an index (a host that warms the run store beside its first listings met it at start). Release 0.24.1: a run folder that was copied, restored from a backup or moved is parsed again once, not at every start (the run store now saves what it read again; 26,000 runs: 4.2 s at every start before, 1.3 s from the second start on). Release 0.24.0: music backends and models are what AbstractCore's registry and the plugins declare, end to end: the music listings give one row per model for the listed task with `usable`, `downloaded` and its download plan (size included), and the plain names list only what can run now; `resolve_capability_selection` answers what a provider / model (or a saved route) selects, with no probe; the VisualFlow `generate_music` node sends every field typed, and a value or key it cannot use fails the run with a typed refusal naming it; an unload says why it did not unload (`in_use` ...); a stored song's tags name the backend and model that ran. Requires AbstractCore 2.43.0. See [CHANGELOG.md](CHANGELOG.md).
 
 **AbstractRuntime** is a durable workflow runtime (interrupt → checkpoint → resume) with an append-only execution ledger.
 
 It is designed for long-running workflows that must survive restarts and explicitly model blocking (human input, timers, external events, subworkflows) without keeping Python stacks alive.
 
-**Version:** 0.25.0 • **Python:** 3.10+
+**Version:** 0.26.0 • **Python:** 3.10+
 
 **Status:** pre-1.0 (API may evolve). For production use, pin versions and follow `CHANGELOG.md`.
 
@@ -5836,9 +5836,30 @@ Retries do not make external effects exactly-once: a target that sends an email 
 | `automation_queries.automation_summary(controller_run)` | one summary: `{automation_id, title, status, revision, trigger, context_mode, target, session_id, workspace_root, next_fire_at, retry_at, current_occurrence, occurrence_count, pending_occurrence, last_outcome, archived_at, created_at, updated_at}` |
 | `automation_queries.latest_occurrence(run_store, automation_id)` | the index row of the highest-numbered occurrence (its newest attempt), or `None` |
 | `latest_occurrence(runtime, automation_id, *, user_turn=True)` | the newest occurrence, the same row as `list_occurrences(limit=1)["items"][0]`, or `None`; reads the controller ledger from its end and stops at the newest admission, so its cost does not grow with the history; `user_turn=False` skips resolving the prompt |
+| `latest_occurrence_card(runtime, controller_run)` | the newest occurrence as a list card shows it, `{run_id, index, status, attempts, fired_at, finished_at, notify, not_started}` (`notify` is `{title}` or `None`, never the body), from the controller's own state (`pending_occurrence` while one is in flight, else `last_outcome`) with no ledger read; the ledger's end (`latest_occurrence`) only when the state cannot say it exactly: a decision in flight, a stopped controller with an occurrence pending, or a `last_outcome` written by AbstractRuntime 0.25.0 or earlier (until that automation's next occurrence) |
 | `automation_queries.list_automations(..., index_rows=rows)` | the same page, built from controller index rows the caller already holds (`list_run_index(role="controller")`), for a host that caches them |
 | `automation_generation(runtime_or_run_store)` | a counter that moves whenever the set of automations or their status may have changed (creation, an applied command, a decision that changes the definition, `paused` or `exhausted`); a host keys its cached listings on it |
 | `adopt_legacy_schedule_projection(run)` | a read-only summary of a legacy `scheduled:*` gateway root, marked `legacy: true` with capabilities `pause`, `resume` and `cancel`; legacy roots are never migrated |
+
+What a list card reads of the controller's state, and its rules (`models.AutomationState`):
+
+- `last_outcome` = `{run_id, index, status, attempts, finished_at, fired_at, notify, not_started}`, written by the
+  completing decision (in its delta, so the ledger replays it). Bounded values only: `notify` is `{title}` (at most
+  `NOTIFY_TITLE_MAX`, 280 characters) or `None`, never the notification's body.
+- `occurrence_excerpt` = `{run_id, excerpt, context_used_tokens}`: the first `EXCERPT_MAX` (280) characters of the
+  answer of the run that completed last. The one field written outside the decision protocol: saved after the
+  completing decision, never in a delta or any decision record. A reader serves it only for that run id and only
+  while the run exists (`RunStore.has_run`); otherwise it reads the run.
+
+Where an occurrence's answer is stored:
+
+| Where | What | Removed when |
+|---|---|---|
+| the occurrence run's file | the whole answer (its output) | the run is deleted |
+| the occurrence run's own ledger | the whole answer | not by a store-level delete of the run |
+| the controller's ledger, the `resume` record of its `dispatch` node | the whole answer, for every occurrence (the subworkflow result; as in 0.25.0) | never (append-only) |
+| the controller's ledger, the `automation.completed` record | the whole answer, only with `notify: true` (the notification's body, in `notify` and `attention`; as in 0.25.0) | never (append-only) |
+| the controller's state, `occurrence_excerpt` (new in this release) | the first 280 characters of the newest completion | replaced at the next completion; not served once its run is gone |
 
 Status is, in order of precedence: `archived` (the definition has `archived_at`, whatever state the controller
 ended in), `failed` (the controller run failed and the host has not brought it back yet, or it was cancelled without being
@@ -6499,6 +6520,15 @@ if email_trigger_consumers(runtime):          # at least one email automation
 - A connection or sign-in failure never raises: the report and `feeder.status()` carry `{code, cause, fix,
   retryable}`, and the next poll waits 60 seconds, doubling up to 15 minutes (`poll(..., force=True)` polls at once).
   No automation is paused.
+
+Storage (`JsonFileEventInbox`): each event is one JSON file, written and fsynced before `append` returns; that file is
+the durable record. The receipt index (`index.json`: `next_seq`, every event id ever received, the dedupe keys) is
+rewritten when `INDEX_FLUSH_EVERY` (64) receipts are past it, whoever appended them, and before a prune; a load
+completes it from the event files past its `next_seq` (another process's appends, a crash's). Readers never read
+`index.json` directly: `head_seq()`, `event_ids()` and `has_dedupe_key()` include the receipts not yet written to it.
+Two processes may append to one inbox (the file lock serializes them). A reader that watches `index.json` for
+changes (AbstractGateway 0.29.0's event stream did) misses up to 63 appends until the next rewrite: update every
+process of an inbox together.
 
 Retention: the inbox keeps received events for 90 days and at most 10,000 events by default. Call
 `prune_email_inbox(runtime, retention={"keep_days": 30, "keep_events": 2000})` (or `EventInboxRetention(...)`) from

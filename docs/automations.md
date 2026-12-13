@@ -910,9 +910,30 @@ Retries do not make external effects exactly-once: a target that sends an email 
 | `automation_queries.automation_summary(controller_run)` | one summary: `{automation_id, title, status, revision, trigger, context_mode, target, session_id, workspace_root, next_fire_at, retry_at, current_occurrence, occurrence_count, pending_occurrence, last_outcome, archived_at, created_at, updated_at}` |
 | `automation_queries.latest_occurrence(run_store, automation_id)` | the index row of the highest-numbered occurrence (its newest attempt), or `None` |
 | `latest_occurrence(runtime, automation_id, *, user_turn=True)` | the newest occurrence, the same row as `list_occurrences(limit=1)["items"][0]`, or `None`; reads the controller ledger from its end and stops at the newest admission, so its cost does not grow with the history; `user_turn=False` skips resolving the prompt |
+| `latest_occurrence_card(runtime, controller_run)` | the newest occurrence as a list card shows it, `{run_id, index, status, attempts, fired_at, finished_at, notify, not_started}` (`notify` is `{title}` or `None`, never the body), from the controller's own state (`pending_occurrence` while one is in flight, else `last_outcome`) with no ledger read; the ledger's end (`latest_occurrence`) only when the state cannot say it exactly: a decision in flight, a stopped controller with an occurrence pending, or a `last_outcome` written by AbstractRuntime 0.25.0 or earlier (until that automation's next occurrence) |
 | `automation_queries.list_automations(..., index_rows=rows)` | the same page, built from controller index rows the caller already holds (`list_run_index(role="controller")`), for a host that caches them |
 | `automation_generation(runtime_or_run_store)` | a counter that moves whenever the set of automations or their status may have changed (creation, an applied command, a decision that changes the definition, `paused` or `exhausted`); a host keys its cached listings on it |
 | `adopt_legacy_schedule_projection(run)` | a read-only summary of a legacy `scheduled:*` gateway root, marked `legacy: true` with capabilities `pause`, `resume` and `cancel`; legacy roots are never migrated |
+
+What a list card reads of the controller's state, and its rules (`models.AutomationState`):
+
+- `last_outcome` = `{run_id, index, status, attempts, finished_at, fired_at, notify, not_started}`, written by the
+  completing decision (in its delta, so the ledger replays it). Bounded values only: `notify` is `{title}` (at most
+  `NOTIFY_TITLE_MAX`, 280 characters) or `None`, never the notification's body.
+- `occurrence_excerpt` = `{run_id, excerpt, context_used_tokens}`: the first `EXCERPT_MAX` (280) characters of the
+  answer of the run that completed last. The one field written outside the decision protocol: saved after the
+  completing decision, never in a delta or any decision record. A reader serves it only for that run id and only
+  while the run exists (`RunStore.has_run`); otherwise it reads the run.
+
+Where an occurrence's answer is stored:
+
+| Where | What | Removed when |
+|---|---|---|
+| the occurrence run's file | the whole answer (its output) | the run is deleted |
+| the occurrence run's own ledger | the whole answer | not by a store-level delete of the run |
+| the controller's ledger, the `resume` record of its `dispatch` node | the whole answer, for every occurrence (the subworkflow result; as in 0.25.0) | never (append-only) |
+| the controller's ledger, the `automation.completed` record | the whole answer, only with `notify: true` (the notification's body, in `notify` and `attention`; as in 0.25.0) | never (append-only) |
+| the controller's state, `occurrence_excerpt` (new in this release) | the first 280 characters of the newest completion | replaced at the next completion; not served once its run is gone |
 
 Status is, in order of precedence: `archived` (the definition has `archived_at`, whatever state the controller
 ended in), `failed` (the controller run failed and the host has not brought it back yet, or it was cancelled without being

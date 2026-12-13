@@ -107,8 +107,18 @@ class AutomationState(TypedDict):
     attention_seq: int
     exhausted: bool
     manual_pending: Optional[Dict[str, str]]
+    # {run_id, index, status, attempts, finished_at, fired_at, notify: {title} | None, not_started}:
+    # the newest finished occurrence, as a list card shows it (`controller.complete_occurrence`
+    # writes it through its decision; `fired_at` marks a value with the card's facts,
+    # `outcome_is_recorded`). Bounded values only: never an answer or a notification body.
     last_outcome: Optional[Dict[str, Any]]
     intent: Optional[Dict[str, Any]]
+    # Absent until the first completion. {run_id, excerpt, context_used_tokens}: the first
+    # `attention.EXCERPT_MAX` characters of that run's answer (`controller.record_occurrence_excerpt`).
+    # The one field written OUTSIDE the decision protocol: saved after the completing decision,
+    # never part of a delta (so in no decision record); keyed by run id, and served only while that
+    # run exists. It stays in this state until the next completion replaces it.
+    occurrence_excerpt: Optional[Dict[str, Any]]
 
 
 class AutomationError(ValueError):

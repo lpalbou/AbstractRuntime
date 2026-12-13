@@ -412,6 +412,9 @@ class OffloadingRunStore(RunStore):
         persisted = _offload_run_state(run, artifact_store=self._artifact_store, max_inline_bytes=self._max_inline_bytes)
         self._inner.save(persisted)
 
+    def has_run(self, run_id: str) -> bool:
+        return self._inner.has_run(run_id)
+
     def load(self, run_id: str) -> Optional[RunState]:
         return self._inner.load(run_id)
 

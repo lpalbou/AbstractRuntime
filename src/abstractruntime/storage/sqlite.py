@@ -817,6 +817,10 @@ class SqliteRunStore(RunStore):
         verify_run_identity(existing, run)
         return existing, False
 
+    def has_run(self, run_id: str) -> bool:
+        rid = str(run_id or "").strip()
+        return bool(rid) and self._db.connection().execute("SELECT 1 FROM runs WHERE run_id = ?;", (rid,)).fetchone() is not None
+
     def load(self, run_id: str) -> Optional[RunState]:
         rid = str(run_id or "").strip()
         if not rid:

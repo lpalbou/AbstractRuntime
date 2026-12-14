@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import bisect
 import contextlib
+import hashlib
 import logging
 import sys
 from array import array
@@ -21,11 +22,12 @@ from dataclasses import dataclass
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .base import IDEMPOTENCY_TAIL_WINDOW, LedgerStore, RunStore, coerce_ledger_seq, mailbox_names_of
 from .serialize import dumps_compact, runstate_to_dict, steprecord_to_dict
 from .change_ring import ChangeRing as _ChangeRing
+from .ledger_metrics import LEDGER_METRIC_KEYS, add_record_metrics
 from ..core.models import RunState, StepRecord, RunStatus, StepStatus, WaitState, WaitReason
 from ..core.run_attribution import workspace_index_fields
 from ..core.run_attribution import automation_index_fields, filter_values, is_turn_root, latest_occurrence_of, row_matches
@@ -2748,6 +2750,14 @@ class JsonFileRunStore(RunStore):
         return results
 
 
+    def child_run_ids(self, *, parent_run_id: str) -> List[str]:
+        """Ids of a parent's child runs, from the children index: no run file is read
+        (`list_children` loads every child's whole state)."""
+        self._ensure_children_index()
+        with self._index_lock:
+            return sorted((self._children_index or {}).get(parent_run_id, set()))
+
+
 def _jsonl_line_records(line: Any) -> List[Dict[str, Any]]:
     """The records one ledger line holds, exactly as `JsonlLedgerStore.list` reads it: one JSON object per line,
     or (crash / manual concatenation) several objects recovered with `raw_decode`; a non-object or unparseable
@@ -2794,6 +2804,26 @@ class _JsonlRowIndex:
         self.size = 0
         self.offsets = array("q")
         self.persisted_size = 0  # the indexed size the `.idx` file on disk covers
+
+
+class _JsonlLedgerMetrics:
+    """The counters of one ledger file (`ledger_metrics.add_record_metrics` over its records) up to byte `size`
+    (newline-terminated lines only). `ino` (the file's inode) and `head` (a fingerprint of its first bytes) say
+    which file they were counted from: a deleted-and-recreated ledger is counted again from its start."""
+
+    __slots__ = ("ino", "size", "counts", "persisted_size", "head")
+
+    def __init__(self, ino: int) -> None:
+        self.ino = ino
+        self.size = 0
+        self.counts = {key: 0 for key in LEDGER_METRIC_KEYS}
+        self.persisted_size = 0  # the counted size the `.met` file on disk covers
+        self.head = ""  # fingerprint of the file's first bytes (`JsonlLedgerStore._metrics_head`)
+
+    def copy(self) -> "_JsonlLedgerMetrics":
+        other = _JsonlLedgerMetrics(self.ino)
+        other.size, other.persisted_size, other.counts, other.head = self.size, self.persisted_size, dict(self.counts), self.head
+        return other
 
 
 # Persisted row index (`ledger_<run_id>.idx`, beside the ledger): magic, then (inode, indexed size, row count) as
@@ -2849,6 +2879,11 @@ class JsonlLedgerStore(LedgerStore):
         # row-address read is a seek + one line parse instead of a full `list()` parse per call.
         self._row_index_lock = threading.Lock()
         self._row_index: "OrderedDict[str, _JsonlRowIndex]" = OrderedDict()
+        # Counters per run (`_JsonlLedgerMetrics`, `metrics_many`): kept beside the ledger (`.met`) and extended by
+        # reading ONLY the bytes appended since (keyed by inode + counted size), so a listing never parses a whole
+        # ledger again, in this process or after a restart.
+        self._metrics_lock = threading.Lock()
+        self._metrics: "OrderedDict[str, _JsonlLedgerMetrics]" = OrderedDict()
 
     def _path(self, run_id: str) -> Path:
         return self._base / f"ledger_{run_id}.jsonl"
@@ -3056,6 +3091,212 @@ class JsonlLedgerStore(LedgerStore):
     def _row_index_drop(self, run_id: str) -> None:
         with self._row_index_lock:
             self._row_index.pop(run_id, None)
+
+    # --- prepared counters (`metrics_many`) --------------------------------
+
+    # Counters kept in memory (a few hundred bytes per run), least recently used evicted. Sized so that a folder
+    # of 100,000 ledgers stays in memory after the boot preparation (about 40 MB at that size): a listing then
+    # costs one stat per run it counts.
+    _METRICS_MAX_RUNS = 131072
+    # The `.met` file is rewritten (atomically, whole: it is one small JSON object) when it does not exist yet,
+    # then once the newly counted ledger bytes reach max(_METRICS_PERSIST_BYTES, 1/_METRICS_PERSIST_FRACTION of
+    # the ledger): a fresh process then parses at most that tail.
+    _METRICS_PERSIST_BYTES = 64 * 1024
+    _METRICS_PERSIST_FRACTION = 8
+
+    def _met_path(self, run_id: str) -> Path:
+        return self._base / f"ledger_{run_id}.met"
+
+    def metrics_many(self, run_ids: List[str]) -> Dict[str, Dict[str, int]]:
+        """Per-run counters of completed ledger records (`ledger_metrics.LEDGER_METRIC_KEYS`), the SQLite store's
+        `metrics_many` over files. A run without a ledger file counts zeros.
+
+        Nothing is parsed twice: each ledger's counters are kept beside it and extended by the complete lines
+        appended since they were last counted. They describe the file they were counted from (inode and size);
+        a ledger that was recreated or cut short is counted again from its start."""
+        out: Dict[str, Dict[str, int]] = {}
+        for raw in run_ids or []:
+            rid = str(raw or "").strip()
+            if not rid or rid in out:
+                continue
+            out[rid] = self._metrics_current(rid)
+        return out
+
+    def prepare_metrics(self, *, should_stop: Optional[Callable[[], bool]] = None) -> int:
+        """Bring the counters of every ledger in the folder up to date, most recently written first (host boot,
+        on a background thread), so the first listing after a start reads prepared numbers instead of counting.
+        A ledger whose counters are current costs one stat and one small read; one never counted is parsed once,
+        and the counters are written beside every ledger whose kept ones are behind. Returns how many ledgers
+        were looked at. `should_stop` (the host is shutting down) ends it early."""
+        ledgers: List[Tuple[float, str]] = []
+        try:
+            with os.scandir(self._base) as entries:
+                for item in entries:
+                    name = item.name
+                    if not (name.startswith("ledger_") and name.endswith(".jsonl")):
+                        continue
+                    try:
+                        ledgers.append((item.stat().st_mtime, name[len("ledger_"):-len(".jsonl")]))
+                    except OSError:
+                        continue
+        except OSError:
+            return 0
+        ledgers.sort(reverse=True)
+        seen = 0
+        parsed = 0
+        for _mtime, run_id in ledgers:
+            if should_stop is not None and should_stop():
+                break
+            parsed += self._metrics_refresh(run_id, persist=True)[1]
+            seen += 1
+            if parsed >= self._PREPARE_PAUSE_EVERY_BYTES:
+                # Parsing holds the interpreter: pause so request threads are served between ledgers.
+                time.sleep(self._PREPARE_PAUSE_S)
+                parsed = 0
+        return seen
+
+    # `prepare_metrics` pauses for _PREPARE_PAUSE_S each time it has parsed this many ledger bytes.
+    _PREPARE_PAUSE_EVERY_BYTES = 4 * 1024 * 1024
+    _PREPARE_PAUSE_S = 0.02
+    # A ledger is read in pieces of this size (a line longer than one piece is read whole).
+    _METRICS_READ_BYTES = 1024 * 1024
+    # The counters remember a fingerprint of the ledger's first bytes: a file recreated under the same name on a
+    # reused inode (or on a filesystem that reports no inode) is not the file they were counted from.
+    _METRICS_HEAD_BYTES = 64
+
+    def _metrics_current(self, run_id: str) -> Dict[str, int]:
+        return self._metrics_refresh(run_id, persist=False)[0]
+
+    def _metrics_refresh(self, run_id: str, *, persist: bool) -> Tuple[Dict[str, int], int]:
+        """(the run's counters brought up to the ledger's end, the ledger bytes parsed to get there). `persist`:
+        write them beside the ledger whenever the kept ones are behind (the boot preparation); a listing writes
+        them only once enough was appended (`_METRICS_PERSIST_BYTES`)."""
+        p = self._path(run_id)
+        try:
+            st = p.stat()
+        except OSError:
+            with self._metrics_lock:
+                self._metrics.pop(run_id, None)
+            return {key: 0 for key in LEDGER_METRIC_KEYS}, 0
+        with self._metrics_lock:
+            entry = self._metrics.get(run_id)
+            if entry is not None and entry.ino == st.st_ino and entry.size == st.st_size:
+                self._metrics.move_to_end(run_id)
+                if not persist or entry.persisted_size == entry.size:
+                    return dict(entry.counts), 0  # nothing appended since: no file is read
+        # Files are read OUTSIDE the lock (a large ledger counted for the first time must not make every other
+        # run's counters wait). Two threads may count the same tail; each works on its own copy and both arrive
+        # at the same counters for the same size, so whichever is stored last is right.
+        if entry is None or entry.ino != st.st_ino or st.st_size < entry.size:
+            entry = self._metrics_load(run_id, p, st) or _JsonlLedgerMetrics(st.st_ino)
+        else:
+            entry = entry.copy()
+        parsed = 0
+        if st.st_size > entry.size:
+            try:
+                parsed = self._metrics_extend(p, entry)
+            except OSError:
+                return dict(entry.counts), 0  # the file went away mid-read: what was counted so far
+        behind = entry.size - entry.persisted_size
+        if behind and (persist or entry.persisted_size == 0 or behind >= max(self._METRICS_PERSIST_BYTES, entry.size // self._METRICS_PERSIST_FRACTION)):
+            self._metrics_persist(run_id, entry)
+        with self._metrics_lock:
+            known = self._metrics.get(run_id)
+            if known is None or known.ino != entry.ino or known.size <= entry.size:
+                self._metrics[run_id] = entry
+            self._metrics.move_to_end(run_id)
+            while len(self._metrics) > self._METRICS_MAX_RUNS:
+                self._metrics.popitem(last=False)
+        return dict(entry.counts), parsed
+
+    def _metrics_load(self, run_id: str, p: Path, st: os.stat_result) -> Optional[_JsonlLedgerMetrics]:
+        """The persisted counters when they can describe THIS file (same inode, a size within it, a fingerprint
+        of its first bytes, every counter a non-negative integer); None otherwise (they are then counted again).
+        Whether the file still starts with those bytes is checked when it is read (`_metrics_extend`)."""
+        try:
+            data = json.loads(self._met_path(run_id).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict) or data.get("v") != 1:
+            return None
+        size, counts, head = data.get("size"), data.get("counts"), data.get("head")
+        if data.get("ino") != st.st_ino or type(size) is not int or not (0 < size <= st.st_size):
+            return None
+        if not isinstance(counts, dict) or any(type(counts.get(k)) is not int or counts[k] < 0 for k in LEDGER_METRIC_KEYS):
+            return None
+        if not isinstance(head, str) or not head:
+            return None
+        entry = _JsonlLedgerMetrics(st.st_ino)
+        entry.counts = {k: counts[k] for k in LEDGER_METRIC_KEYS}
+        entry.size = entry.persisted_size = size
+        entry.head = head
+        return entry
+
+    def _metrics_persist(self, run_id: str, entry: _JsonlLedgerMetrics) -> None:
+        """Write the counters atomically beside the ledger (best effort: a failure only costs a re-count later)."""
+        if entry.size <= 0:
+            return
+        target = self._met_path(run_id)
+        tmp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            tmp.write_text(
+                dumps_compact({"v": 1, "ino": entry.ino, "size": entry.size, "head": entry.head, "counts": entry.counts}),
+                encoding="utf-8",
+            )
+            replace_file(tmp, target)
+            entry.persisted_size = entry.size
+        except OSError:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+
+    @classmethod
+    def _metrics_head(cls, f: Any, counted: int) -> str:
+        """The fingerprint of the first bytes of what was counted (at most `_METRICS_HEAD_BYTES` of them)."""
+        f.seek(0)
+        return hashlib.sha1(f.read(min(cls._METRICS_HEAD_BYTES, counted))).hexdigest()
+
+    @classmethod
+    def _metrics_extend(cls, p: Path, entry: _JsonlLedgerMetrics) -> int:
+        """Count the complete lines after `entry.size` (each read as `list()` would read it), in pieces; returns
+        the bytes parsed. Counters that were not counted from this file (it does not start with the bytes they
+        remember, or what they counted does not end on a line break) are counted again from the start."""
+        parsed = 0
+        with p.open("rb") as f:
+            if entry.size:
+                same = cls._metrics_head(f, entry.size) == entry.head
+                if same:
+                    f.seek(entry.size - 1)
+                    same = f.read(1) == b"\n"
+                if not same:
+                    entry.size = entry.persisted_size = 0
+                    entry.counts = {key: 0 for key in LEDGER_METRIC_KEYS}
+            f.seek(entry.size)
+            pending = b""
+            while True:
+                piece = f.read(cls._METRICS_READ_BYTES)
+                if not piece:
+                    break  # `pending` is a line without its newline, still being written: counted next time
+                data = pending + piece if pending else piece
+                pos = 0
+                while True:
+                    nl = data.find(b"\n", pos)
+                    if nl < 0:
+                        break
+                    for record in _jsonl_line_records(data[pos:nl]):
+                        add_record_metrics(entry.counts, record)
+                    pos = nl + 1
+                pending = data[pos:]
+                entry.size += pos
+                parsed += pos
+            if entry.size:
+                entry.head = cls._metrics_head(f, entry.size)
+        return parsed
+
+    def _metrics_drop(self, run_id: str) -> None:
+        with self._metrics_lock:
+            self._metrics.pop(run_id, None)
+        with contextlib.suppress(OSError):
+            self._met_path(run_id).unlink()
 
     def get_record_unresolved(self, run_id: str, seq: int) -> Optional[Dict[str, Any]]:
         """Point read through the line-offset index: one seek + one line parse at the record's POSITION, verified
@@ -3480,4 +3721,5 @@ class JsonlLedgerStore(LedgerStore):
         self._row_index_drop(rid)
         with contextlib.suppress(OSError):
             self._idx_path(rid).unlink()
+        self._metrics_drop(rid)
         return count

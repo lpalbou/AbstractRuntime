@@ -500,6 +500,14 @@ class OffloadingRunStore(RunStore):
             raise NotImplementedError("Inner RunStore does not support list_children")
         return fn(parent_run_id=parent_run_id, status=status)
 
+    def child_run_ids(self, *, parent_run_id: str):
+        """Pass through the id-only child lookup (no run document is read or re-hydrated); an inner store
+        without it answers from `list_children`."""
+        fn = getattr(self._inner, "child_run_ids", None)
+        if callable(fn):
+            return fn(parent_run_id=parent_run_id)
+        return [run.run_id for run in self.list_children(parent_run_id=parent_run_id)]
+
     # --- event-wait lookup passthrough ---
     #
     # EXPLICIT, like every other method on this wrapper (the P1-4 lesson on
@@ -713,3 +721,8 @@ class OffloadingLedgerStore(LedgerStore):
             except Exception:
                 return {}
         return {}
+
+    def prepare_metrics(self, *, should_stop=None) -> int:
+        """Pass through the inner store's counter preparation (host boot); 0 when it has none."""
+        fn = getattr(self._inner, "prepare_metrics", None)
+        return int(fn(should_stop=should_stop) or 0) if callable(fn) else 0

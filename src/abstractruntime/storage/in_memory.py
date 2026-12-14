@@ -204,6 +204,10 @@ class InMemoryRunStore(RunStore):
         ]
         return min(deadlines) if deadlines else None
 
+    def child_run_ids(self, *, parent_run_id: str) -> List[str]:
+        """Ids of a parent's child runs."""
+        return [run_id for run_id, run in self._runs.items() if run.parent_run_id == parent_run_id]
+
     def list_children(
         self,
         *,

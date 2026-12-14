@@ -1175,6 +1175,16 @@ class SqliteRunStore(RunStore):
         value = row["d"] if row is not None else None
         return str(value) if value else None
 
+    def child_run_ids(self, *, parent_run_id: str) -> List[str]:
+        """Ids of a parent's child runs: one indexed column, no run document is read."""
+        parent = str(parent_run_id or "").strip()
+        if not parent:
+            return []
+        rows = self._db.connection().execute(
+            "SELECT run_id FROM runs WHERE parent_run_id = ? ORDER BY created_at ASC, run_id ASC;", (parent,)
+        ).fetchall()
+        return [str(row["run_id"]) for row in rows or [] if row["run_id"]]
+
     def list_children(
         self,
         *,

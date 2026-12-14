@@ -10,6 +10,25 @@ Unreleased changes live in [`changelog.d/`](changelog.d/README.md), one file per
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-14
+
+### Added
+
+- **A run's ledger counters are kept beside its ledger file** (`storage/json_files.py`, `storage/ledger_metrics.py`).
+  `JsonlLedgerStore.metrics_many(run_ids)` answers what `SqliteLedgerStore.metrics_many` answers (`steps`,
+  `llm_calls`, `tool_calls`, `tokens_total`, `tokens_input`, `tokens_output` of completed records) without
+  parsing a ledger twice: the counters live in `ledger_<run_id>.met`, describe the file they were counted from
+  (inode, counted size and a fingerprint of its first bytes) and are extended by the complete lines appended
+  since, read in pieces; a ledger that was recreated or cut short is counted again from its start, and deleting
+  a run deletes them. A caller that counted from
+  `list()` (the gateway's conversation list) read every listed ledger whole on each call after a restart.
+  `prepare_metrics()` brings every ledger of the folder up to date, most recently written first (a host's boot,
+  on a background thread: it pauses between ledgers it had to parse and takes `should_stop`).
+  `ledger_metrics.metrics_of_records` is the one counting rule for stores without the query.
+- **A parent's children by id, without loading them** (`child_run_ids(parent_run_id=...)` on the file, SQLite and
+  in-memory run stores, passed through by `OffloadingRunStore`). `list_children` loads every child's whole run
+  state; a caller that only walks the tree (totals of a run and the runs below it) needed their ids.
+
 ## [0.26.0] - 2026-12-13
 
 ### Added

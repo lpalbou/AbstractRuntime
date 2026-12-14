@@ -167,6 +167,11 @@ class ObservableLedgerStore(LedgerStore):
                 return {}
         return {}
 
+    def prepare_metrics(self, *, should_stop=None) -> int:
+        """Pass through the inner store's counter preparation (host boot); 0 when it has none."""
+        fn = getattr(self._inner, "prepare_metrics", None)
+        return int(fn(should_stop=should_stop) or 0) if callable(fn) else 0
+
     def subscribe(
         self,
         callback: LedgerSubscriber,
